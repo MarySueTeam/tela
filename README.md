@@ -29,6 +29,8 @@
 
 On an RTX 4090 in identical dense mode with `--spark off` on both engines, `tela v0.3.1` beats [ComfyUI](https://github.com/comfyanonymous/ComfyUI) 0.45 on every modality at matching INT8 precision. With calibrated 11.8 GB W4A8 checkpoints, `tela` stays faster than ComfyUI INT8 while cutting peak VRAM by 22% to 43%, and streams the full 54B stack down to 6 GB GPUs without OOMs.
 
+Beyond the dense baseline, `tela` ships SOTA inference optimizations built in by default, including [Spark](https://arxiv.org/abs/2611.24256) sparse attention, [TeaCache](https://arxiv.org/abs/2411.19108) audio-safe step skipping, and [TileShare](https://arxiv.org/abs/2610.32233) VAE decoding. Turning them on adds a large extra speedup on long video and high-resolution stills, dropping 10 s Ref2VA INT8 from `229.3 s` dense down to `171.5 s`, or `1.45×` faster than ComfyUI Dense.
+
 | Live RTX 4090 CLI HUD · Still | Live RTX 4090 CLI HUD · Video |
 |:---:|:---:|
 | <img src="docs/assets/cli-hud-live.gif" width="400" alt="RTX 4090 still Kitty HUD"> | <img src="docs/assets/cli-hud-crush-video.gif" width="400" alt="RTX 4090 video mini-GIF Kitty HUD"> |
@@ -38,7 +40,7 @@ On an RTX 4090 in identical dense mode with `--spark off` on both engines, `tela
 
 - Faster than ComfyUI 0.45 INT8 Dense across every modality on RTX 4090: `1.22×` on 16.82 MP `H3-Image`, `1.25×` on 3 s Ref2VA, `1.18×` on 5 s Ref2VA, `1.08×` on 10 s Ref2VA, `1.28×` on 3 s I2V, `1.36×` on 3 s T2V, and `2.44×` to `3.23×` faster cold boot.
 - Calibrated 11.8 GB W4A8 checkpoints for `Ref2VA`, `FL2VA`, and `H3-Image` on [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) load in `1.37 s` with zero runtime calibration and stay faster than ComfyUI INT8 at `13.3` to `18.0 GiB` peak VRAM versus `23.2` to `23.5 GiB`.
-- At 10 s Dense Ref2VA, where quadratic attention dominates runtime, `tela v0.3.1` beats ComfyUI `248.6 s` in both INT8 at `229.3 s` and calibrated W4A8 at `246.7 s` with `5.2 GiB` lower VRAM. Turning on [Spark](https://arxiv.org/abs/2611.24256) with `--spark on` drops 10 s time to `171.5 s`, or `1.45×` faster than ComfyUI Dense.
+- At 10 s Dense Ref2VA, where quadratic attention dominates runtime, `tela v0.3.1` beats ComfyUI `248.6 s` in both INT8 at `229.3 s` and calibrated W4A8 at `246.7 s` with `5.2 GiB` lower VRAM. Built-in Spark attention cuts that 10 s INT8 wall down to `171.5 s`, or `1.45×` faster than ComfyUI Dense.
 - Native `MiniMax-H3-Image` auto-detects 6-step PDD sigmas, `euler`, `cfg=1.0`, and 16 MP default at `13.1 GiB` peak VRAM. `--image-vae auto` prefers [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae) to cut the 16 px ViT patch grid by 85% to 100% at zero extra decode time, falling back to official `minimax_h3_image_vae_fp16`.
 - `--qkv-chunk auto` trims 15.1 s FL2VA peak VRAM from `20.96 GiB` to `17.10 GiB` and speeds up DiT by `6.5 s`. [MultiDiffusion](https://arxiv.org/abs/2302.08113) holds flat `O(1)` VRAM out to 60 s, `lora/stack.cpp` loads ComfyUI and Civitai Kohya LoRAs natively, and `~/.tela/models` works with zero env vars.
 - Verified on RTX 4090 `sm_89` and RTX 3090 `sm_86`: zero compiler warnings, zero `scripts/perf_lint.py` violations, 31/31 CPU CTests and 16/16 GPU L0 tests passing, zero `compute-sanitizer` errors, and zero register spills across all CUDA kernels.
