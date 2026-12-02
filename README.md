@@ -217,11 +217,11 @@ Opt-in [CodecOPSD](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob
 
 ### 2 · Long-Video Windowing From 6 s to 60 s (`MultiDiffusion`)
 
-Full-sequence attention grows quadratically in VRAM as clip length increases. `tela` runs temporal context windows with `--window-frames 141 --window-overlap 39` on MiniMax-H3's `5k+2` latent grid using `average` pyramid blending for guided V2V swaps and `pin` clean-history seams for unguided long video. Peak VRAM stays flat at `O(1)` from 6 s out to 60 s, or 1,433 frames, with a seam-to-intra ratio of `0.959×`.
+Full-sequence attention grows quadratically in VRAM as clip length increases. `tela` runs temporal context windows with `--window-frames 141` on MiniMax-H3's `5k+2` latent grid using `average` pyramid blending for guided V2V swaps and `pin` clean-history seams with ` || ` per-window story beats for unguided long video. Peak VRAM stays flat at `O(1)` from 6 s out to 60 s, or 1,433 frames, with zero seam pops.
 
-| 10.1 s Motion Guide | `tela` MultiDiffusion 2-Window Output |
-|:---:|:---:|
-| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/guide-crush-10s-real.gif" width="220">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/guide-crush-10s-real.mp4)<br>`crush-source.mp4` · 243 f · 10.125 s · 48 kHz audio | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_10s_windowed_w4a8.gif" width="220">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_10s_windowed_w4a8.mp4)<br>W4A8 · 2 windows · 171.5 s DiT · 9.3 s decode · 20.4 GB VRAM |
+| 10.1 s Motion Guide | 10.1 s · 2-Window Swap (`average`) | ★ 20.0 s · 5-Window Single-Take (`pin` + ` \|\| `) |
+|:---:|:---:|:---:|
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/guide-crush-10s-real.gif" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/guide-crush-10s-real.mp4)<br>`crush-source.mp4` · 243 f · 10.1 s · 48 kHz audio | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_10s_windowed_w4a8.gif" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_10s_windowed_w4a8.mp4)<br>W4A8 · 2 windows · 171.5 s DiT · 20.4 GB · 4090 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_arcade_20s_5win_w4a8.gif" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_arcade_20s_5win_w4a8.mp4)<br>W4A8 · **5 windows** · 481 f · **15.5 GiB** flat VRAM · 32 kHz audio · 3090 |
 
 Flat-VRAM MultiDiffusion scaling measured on RTX 4090 at 0.92 MP:
 
