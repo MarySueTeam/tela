@@ -232,14 +232,7 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
       reserve(linear::weight_bytes(Format::bf16, linears[idx].rows, linears[idx].cols));
   }
   constexpr std::size_t k_pin_headroom_bytes = std::size_t(512) << 20;
-  const std::size_t avail_bytes = os::host_mem_available_bytes();
-  if (avail_bytes > 0 && total_bytes + k_pin_headroom_bytes > avail_bytes) {
-    throw std::runtime_error(std::format(
-        "dit_load: pinned refiner needs {:.1f} MiB + {:.0f} MiB headroom, only {:.1f} MiB host RAM available",
-        double(total_bytes) / (1024.0 * 1024.0), double(k_pin_headroom_bytes) / (1024.0 * 1024.0),
-        double(avail_bytes) / (1024.0 * 1024.0)));
-  }
-  model.refiner_pinned = std::make_unique<Pinned>(total_bytes);
+  model.refiner_pinned = pin_checked(total_bytes, "dit refiner weights", k_pin_headroom_bytes);
   std::byte* base = model.refiner_pinned->data();
   std::size_t cursor = 0;
   auto alloc_host = [&](std::size_t b) -> std::byte* {
@@ -789,7 +782,8 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
   if (plan.offload_refiner || resident < block_count) {
     log("dit_load",
         std::format("budget_mib={:.0f} refiner={} resident={}/{} heap_mapped_mib={:.1f} heap_used_mib={:.1f}",
-                    double(plan.effective_budget_bytes) / (1024.0 * 1024.0), plan.offload_refiner ? "pinned" : "gpu",
+                    double(plan.effective_budget_bytes) / (1024.0 * 1024.0),
+                    plan.offload_refiner ? (model.refiner_pinned && model.refiner_pinned->is_pinned() ? "pinned" : "pageable") : "gpu",
                     resident, block_count, double(model.heap.mapped()) / (1024.0 * 1024.0),
                     double(model.heap.used()) / (1024.0 * 1024.0)));
   }

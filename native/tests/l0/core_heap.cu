@@ -3,16 +3,19 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "check.h"
 #include "core/check.h"
 #include "core/heap.h"
+#include "core/os.h"
+#include "core/ring.h"
 
 namespace {
 
@@ -189,52 +192,99 @@ void test_partial_residency(std::mt19937& random) {
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
-void set_env_var(const char* name, const char* value) {
-#ifdef _WIN32
-  _putenv_s(name, value ? value : "");
-#else
-  if (value) ::setenv(name, value, 1);
-  else ::unsetenv(name);
-#endif
+struct EnvGuard {
+  const char* name;
+  std::string prev;
+  EnvGuard(const char* n, const char* value) : name(n), prev(h3::os::env_var(n)) {
+    if (value) h3::os::set_env(name, value);
+    else h3::os::unset_env(name);
+  }
+  ~EnvGuard() {
+    if (prev.empty()) h3::os::unset_env(name);
+    else h3::os::set_env(name, prev.c_str());
+  }
+};
+
+void verify_pageable_heap_and_ring(std::mt19937& random) {
+  cudaStream_t stream = nullptr;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  h3::Heap heap;
+  constexpr std::size_t words = 2 * MiB / 4;
+  constexpr std::size_t bytes = words * 4;
+  Buffer resident{static_cast<std::uint32_t*>(heap.alloc(bytes)), words, std::uint32_t(random())};
+  fill(stream, resident);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  heap.align_granularity();
+  const std::size_t tail_off = heap.used();
+  heap.reserve_host(tail_off + 3 * bytes);
+  require(!heap.is_host_pinned(), "pageable fallback heap must report !is_host_pinned()");
+
+  std::vector<std::size_t> piece_offs(3);
+  std::vector<std::uint32_t> piece_seeds(3);
+  for (int p = 0; p < 3; ++p) {
+    heap.align_granularity();
+    piece_offs[p] = heap.used();
+    (void)heap.alloc_unmapped(bytes);
+    auto* dst = reinterpret_cast<std::uint32_t*>(heap.host_mut_at(piece_offs[p]));
+    piece_seeds[p] = std::uint32_t(random());
+    for (std::size_t i = 0; i < words; ++i) dst[i] = std::uint32_t(i) * 2654435761u + piece_seeds[p];
+  }
+
+  h3::Pieces pieces;
+  pieces.slot_bytes = bytes;
+  for (int p = 0; p < 3; ++p) pieces.copies.push_back({h3::Copy{heap.host_at(piece_offs[p]), 0, bytes}});
+  std::byte* dev_ring = nullptr;
+  CUDA_CHECK(cudaMalloc(&dev_ring, 2 * bytes));
+  {
+    h3::Ring ring(pieces, 2, dev_ring, stream);
+    ring.prefetch();
+    for (int p = 0; p < 3; ++p) {
+      const std::byte* slot = ring.acquire(p);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      require_pattern(Buffer{reinterpret_cast<std::uint32_t*>(const_cast<std::byte*>(slot)), words, piece_seeds[p]},
+                      "pageable Ring piece " + std::to_string(p));
+      ring.release(p);
+    }
+  }
+  CUDA_CHECK(cudaFree(dev_ring));
+
+  heap.park(stream);
+  require(heap.is_parked(), "pageable heap park failed");
+  dirty_free_pages();
+  heap.restore(stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  require(!heap.is_parked(), "pageable heap restore failed");
+  require_pattern(resident, "after pageable park/restore resident");
+  for (int p = 0; p < 3; ++p)
+    require_pattern(Buffer{reinterpret_cast<std::uint32_t*>(heap.base_address() + piece_offs[p]), words, piece_seeds[p]},
+                    "after pageable park/restore tail " + std::to_string(p));
+  CUDA_CHECK(cudaStreamDestroy(stream));
+  require(cudaGetLastError() == cudaSuccess, "pageable heap fallback left sticky CUDA error");
 }
 
 void test_pageable_host_fallback(std::mt19937& random) {
-  const std::string prev = h3::os::env_var("H3_HOST_PIN_LIMIT_MB");
-  set_env_var("H3_HOST_PIN_LIMIT_MB", "0");
-  try {
+  if (h3::os::host_mem_available_bytes() >= std::size_t(1024) * MiB && h3::os::env_var("H3_HOST_PIN_LIMIT_MB").empty()) {
+    h3::Heap pinned_heap;
+    pinned_heap.reserve_host(4 * MiB);
+    require(pinned_heap.is_host_pinned(), "normal Heap::reserve_host must stay pinned when RAM permits");
+  }
+  {
+    EnvGuard ram("H3_HOST_RAM_MB", nullptr);
+    EnvGuard limit("H3_HOST_PIN_LIMIT_MB", "0");
     h3::Pinned buf(4 * MiB, true);
     require(!buf.is_pinned(), "H3_HOST_PIN_LIMIT_MB=0 must fall back to pageable host memory");
-
-    cudaStream_t stream = nullptr;
-    CUDA_CHECK(cudaStreamCreate(&stream));
-    h3::Heap heap;
-    constexpr std::size_t words = 2 * MiB / 4;
-    Buffer resident{static_cast<std::uint32_t*>(heap.alloc(words * 4)), words, std::uint32_t(random())};
-    fill(stream, resident);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    heap.align_granularity();
-    const std::size_t tail_off = heap.used();
-    (void)heap.alloc_unmapped(words * 4);
-    auto* tail_words = reinterpret_cast<std::uint32_t*>(heap.host_mut_at(tail_off));
-    const std::uint32_t tail_seed = std::uint32_t(random());
-    for (std::size_t i = 0; i < words; ++i) tail_words[i] = std::uint32_t(i) * 2654435761u + tail_seed;
-
-    heap.park(stream);
-    require(heap.is_parked(), "pageable heap park failed");
-    dirty_free_pages();
-    heap.restore(stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    require(!heap.is_parked(), "pageable heap restore failed");
-    require_pattern(resident, "after pageable park/restore resident");
-    require_pattern(Buffer{reinterpret_cast<std::uint32_t*>(heap.base_address() + tail_off), words, tail_seed},
-                    "after pageable park/restore unmapped tail");
-    CUDA_CHECK(cudaStreamDestroy(stream));
-  } catch (...) {
-    set_env_var("H3_HOST_PIN_LIMIT_MB", prev.empty() ? nullptr : prev.c_str());
-    throw;
+    require(std::string_view(buf.fallback_reason()) == "host_pin_limit", "expected host_pin_limit fallback reason");
+    verify_pageable_heap_and_ring(random);
   }
-  set_env_var("H3_HOST_PIN_LIMIT_MB", prev.empty() ? nullptr : prev.c_str());
+  {
+    EnvGuard limit("H3_HOST_PIN_LIMIT_MB", nullptr);
+    EnvGuard ram("H3_HOST_RAM_MB", "1");
+    h3::Pinned buf(4 * MiB, true);
+    require(!buf.is_pinned(), "low host RAM must fall back to pageable host memory without throwing");
+    require(std::string_view(buf.fallback_reason()) == "low_host_ram", "expected low_host_ram fallback reason");
+    verify_pageable_heap_and_ring(random);
+  }
 }
 
 }  // namespace

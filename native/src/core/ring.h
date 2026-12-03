@@ -26,24 +26,20 @@ class Pinned {
   std::byte* data() const { return data_; }
   std::size_t size() const { return size_; }
   bool is_pinned() const { return is_pinned_; }
+  const char* fallback_reason() const { return fallback_reason_; }
 
  private:
   std::byte* data_ = nullptr;
   std::size_t size_ = 0;
   bool is_pinned_ = false;
+  const char* fallback_reason_ = nullptr;
 };
 
 inline std::unique_ptr<Pinned> try_pin(std::size_t bytes) {
   return bytes > 0 ? std::make_unique<Pinned>(bytes) : nullptr;
 }
 
-inline std::unique_ptr<Pinned> pin_checked(std::size_t bytes, const char* label, std::size_t headroom_bytes = 0) {
-  const std::size_t avail = os::host_mem_available_bytes();
-  if (avail > 0 && (bytes > avail || headroom_bytes > avail - bytes))
-    throw std::runtime_error(std::string(label) + ": need " + std::to_string(bytes + headroom_bytes) +
-                             " pinned host bytes, only " + std::to_string(avail) + " available");
-  return std::make_unique<Pinned>(bytes);
-}
+std::unique_ptr<Pinned> pin_checked(std::size_t bytes, const char* label, std::size_t headroom_bytes = 0);
 
 struct Pieces {
   std::vector<std::vector<Copy>> copies;

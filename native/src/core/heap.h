@@ -34,6 +34,8 @@ class Heap {
   const std::byte* host_at(std::size_t offset) const;
   std::byte* host_mut_at(std::size_t offset);
   bool is_parked() const { return is_parked_; }
+  bool is_host_pinned() const { return host_ && host_->is_pinned(); }
+  const char* host_fallback_reason() const { return host_ ? host_->fallback_reason() : nullptr; }
 
  private:
   static constexpr std::size_t k_no_tail = std::numeric_limits<std::size_t>::max();

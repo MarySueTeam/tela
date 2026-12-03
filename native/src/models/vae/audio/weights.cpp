@@ -184,12 +184,7 @@ std::vector<float> pack_decoder_layout(const std::filesystem::path& checkpoint, 
 }
 
 std::unique_ptr<Pinned> pin_weights(const std::vector<float>& host, std::size_t bytes) {
-  const std::size_t avail_bytes = os::host_mem_available_bytes();
-  if (avail_bytes > 0 && bytes > avail_bytes) {
-    throw std::runtime_error("audio_vae: pinned weights need " + std::to_string(bytes >> 20) + " MiB but only " +
-                             std::to_string(avail_bytes >> 20) + " MiB host RAM is available");
-  }
-  auto pinned = std::make_unique<Pinned>(bytes);
+  auto pinned = pin_checked(bytes, "audio_vae weights");
   std::memcpy(pinned->data(), host.data(), bytes);
   return pinned;
 }

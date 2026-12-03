@@ -907,6 +907,9 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   const auto start = Clock::now();
   out = {};
   perf::state().reset();
+  if (const char* reason = e.model.heap.host_fallback_reason()) perf::state().note("heap_host_pageable", reason);
+  if (e.model.refiner_pinned)
+    if (const char* reason = e.model.refiner_pinned->fallback_reason()) perf::state().note("host_pin_pageable", reason);
 
   RenderState s;
   s.eff = in, s.eff_pack = e.options.pack, s.eff_attn = effective_attention(e.options);

@@ -2,51 +2,77 @@
 
 #include "core/check.h"
 #include "core/os.h"
+#include "core/perf.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
 namespace h3 {
 namespace {
-constexpr std::size_t huge_page = std::size_t(2) << 20;
+constexpr std::size_t k_huge_page = std::size_t(2) << 20;
+constexpr std::size_t k_pin_headroom_bytes = std::size_t(512) << 20;
 
-bool within_pin_limit(std::size_t bytes) {
+const char* pin_block_reason(std::size_t bytes) {
   const std::string env = os::env_var("H3_HOST_PIN_LIMIT_MB");
-  if (env.empty()) return true;
-  char* end = nullptr;
-  const long long mb = std::strtoll(env.c_str(), &end, 10);
-  if (end == env.c_str()) return true;
-  return mb > 0 && bytes <= (std::size_t(mb) << 20);
+  if (!env.empty()) {
+    char* end = nullptr;
+    const long long mb = std::strtoll(env.c_str(), &end, 10);
+    if (end != env.c_str()) {
+      if (mb <= 0) return "host_pin_limit";
+      constexpr std::size_t max_mb = std::numeric_limits<std::size_t>::max() >> 20;
+      if (static_cast<std::size_t>(mb) <= max_mb && bytes > (static_cast<std::size_t>(mb) << 20))
+        return "host_pin_limit";
+    }
+  }
+  const std::size_t avail = os::host_mem_available_bytes();
+  if (avail > 0 && (bytes > avail || k_pin_headroom_bytes > avail - bytes)) return "low_host_ram";
+  return nullptr;
 }
 }
 
 Pinned::Pinned(std::size_t bytes, bool allow_pageable) {
-  if (bytes == 0) throw std::invalid_argument("Pinned: size must be nonzero");
-  size_ = (bytes + huge_page - 1) / huge_page * huge_page;
+  if (bytes == 0 || bytes > std::numeric_limits<std::size_t>::max() - k_huge_page + 1)
+    throw std::invalid_argument("Pinned: size must be nonzero");
+  size_ = (bytes + k_huge_page - 1) / k_huge_page * k_huge_page;
+  const char* skip_reason = allow_pageable ? pin_block_reason(size_) : nullptr;
   data_ = static_cast<std::byte*>(os::alloc_hugepage(size_));
-  if (!allow_pageable || within_pin_limit(size_)) {
+  if (!skip_reason) {
     const cudaError_t error = cudaHostRegister(data_, size_, cudaHostRegisterPortable);
     if (error == cudaSuccess) {
       is_pinned_ = true;
       return;
     }
+    (void)cudaGetLastError();
     if (!allow_pageable) {
       os::free_hugepage(data_, size_);
       data_ = nullptr;
       throw std::runtime_error(std::string("Pinned: cudaHostRegister of ") + std::to_string(size_) + " bytes: " + cudaGetErrorString(error));
     }
-    (void)cudaGetLastError();
+    fallback_reason_ = "cudaHostRegister_oom";
+  } else {
+    fallback_reason_ = skip_reason;
   }
 }
 
 Pinned::~Pinned() {
   if (data_) {
-    if (is_pinned_) cudaHostUnregister(data_);
+    if (is_pinned_ && cudaHostUnregister(data_) != cudaSuccess) (void)cudaGetLastError();
     os::free_hugepage(data_, size_);
   }
+}
+
+std::unique_ptr<Pinned> pin_checked(std::size_t bytes, const char* label, std::size_t headroom_bytes) {
+  const std::size_t avail = os::host_mem_available_bytes();
+  if (avail > 0 && (bytes > avail || headroom_bytes > avail - bytes))
+    throw std::runtime_error(std::string(label) + ": need " + std::to_string(bytes + headroom_bytes) +
+                             " host bytes, only " + std::to_string(avail) + " available");
+  auto pinned = std::make_unique<Pinned>(bytes, true);
+  if (!pinned->is_pinned()) perf::state().note("host_pin_pageable", pinned->fallback_reason());
+  return pinned;
 }
 
 Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute)

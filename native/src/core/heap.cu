@@ -148,12 +148,11 @@ void Heap::ensure_reserved() {
 
 void Heap::ensure_host(std::size_t bytes) {
   if (host_ && bytes <= host_->size()) return;
-  const std::size_t avail = os::host_mem_available_bytes();
-  if (avail > 0 && bytes > avail)
-    throw std::runtime_error("Heap: need " + std::to_string(bytes) + " host bytes, only " + std::to_string(avail) + " available");
+  const bool need_copy = host_ && ((host_valid_ && used_ > 0) || tail_start_ < used_);
+  if (host_ && !need_copy) host_.reset();
   auto next = std::make_unique<Pinned>(bytes, true);
-  if (!next->is_pinned()) perf::state().note("heap_host_pageable", "cudaHostRegister_fallback");
-  if (host_) {
+  if (!next->is_pinned()) perf::state().note("heap_host_pageable", next->fallback_reason());
+  if (need_copy) {
     if (host_valid_ && used_ > 0) {
       std::memcpy(next->data(), host_->data(), used_);
     } else if (tail_start_ < used_) {

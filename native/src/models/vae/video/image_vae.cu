@@ -551,12 +551,7 @@ struct ImageDecoder::Impl {
     layer_bytes = ml.bytes(256);
 
     const std::size_t total_bytes = static_bytes + std::size_t(layers) * layer_bytes;
-    const std::size_t avail = os::host_mem_available_bytes();
-    if (avail > 0 && total_bytes > avail) {
-      throw std::runtime_error("ImageDecoder: need " + std::to_string(total_bytes) +
-                               " pinned host bytes, only " + std::to_string(avail) + " available");
-    }
-    pinned = std::make_unique<Pinned>(total_bytes);
+    pinned = pin_checked(total_bytes, "ImageDecoder");
 
     Bump sb = Bump::over(pinned->data(), static_bytes);
     ImageStatic sw = carve_static(sb, layers);
