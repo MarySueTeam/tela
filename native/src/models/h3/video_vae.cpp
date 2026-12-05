@@ -294,7 +294,7 @@ PersistentDecode carve_persistent(nn::Ctx& c, const DecodePlan& p, std::size_t s
   else s.dev_ring = static_cast<std::byte*>(c.alloc_ws(std::size_t(k_ring_slots) * slot_bytes).data);
   s.dev_blas_ws = c.alloc_ws(k_blas_ws_bytes).data;
   if (!p.single_tile) s.dev_prev_overlap = c.alloc<__half>(k_frame_overlap * k_rgb_channels * p.H, p.W).data;
-  const int rope_rows = (is_int4 || p.tileshare) ? p.rows_per_tile : p.total_rows;
+  const int rope_rows = p.tileshare ? p.B_max * p.rows_per_tile : (is_int4 ? p.rows_per_tile : p.total_rows);
   s.buf_rope = c.alloc<float2>(rope_rows, k_dec_rope_pairs).data;
   s.buf_segs = c.alloc<std::int32_t>(p.B_max + 1, 1).data;
   if (!p.single_tile) {
@@ -613,7 +613,6 @@ void run_chunk_tileshare(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, 
 
   StaticWeights sw{};
   if (!c.is_measuring()) {
-    launch_build_rope(1, ct, p.th_lat, p.tw_lat, pers.buf_rope, pers.buf_segs, c.stream);
     Bump sb = Bump::over(pers.dev_static, static_bytes);
     sw = carve_static(sb);
   }
@@ -652,6 +651,10 @@ void run_chunk_tileshare(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, 
     for (int tg = 0; tg < p.total_tiles; tg += p.B_max) {
       const int B = std::min(p.B_max, p.total_tiles - tg);
       const int total_rows = B * rows_per_tile;
+      // [Agent] rope is indexed group-local by the attention kernel, so each group gets its own
+      // table built from its tile origins; one global table misplaces every group after the first.
+      launch_build_rope(B, ct, p.th_lat, p.tw_lat, pers.buf_rope, pers.buf_segs, c.stream,
+                        pers.dev_tile_yx + std::size_t(tg) * 2, p.h_lat, p.w_lat);
       launch_denorm_pack_tiles(pers.dev_latent, pers.dev_mean, pers.dev_std, pers.dev_tile_yx + tg * 2, B, t_slice, 0,
                                ct, p.h_lat, p.w_lat, p.th_lat, p.tw_lat, pers.dev_z, c.stream);
       buf_cur = coded_a.data;

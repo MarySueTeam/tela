@@ -82,7 +82,7 @@ __device__ __forceinline__ void load_latent_tok24(const float* __restrict__ z, i
 }
 
 __global__ void build_rope_kernel(int B, int T, int H, int W, float2* __restrict__ rope,
-                                  std::int32_t* __restrict__ segs) {
+                                  std::int32_t* __restrict__ segs, const int* __restrict__ origins, int hg, int wg) {
   const int num_patches = T * H * W, rows_per_tile = num_patches + k_dec_suffix_tokens;
   const int row = int(blockIdx.x * blockDim.x + threadIdx.x);
   if (row <= B) segs[row] = row * rows_per_tile;
@@ -94,9 +94,18 @@ __global__ void build_rope_kernel(int B, int T, int H, int W, float2* __restrict
     for (int j = 0; j < k_dec_rope_pairs; ++j) out[j] = float2{1.f, 0.f};
     return;
   }
+  // [Agent] origins!=null places each tile at its global latent offset so shared-canvas attention
+  // sees consistent positions across tiles; null keeps the legacy tile-local frame.
+  int oy = 0, ox = 0;
+  if (origins != nullptr) {
+    const int t = row / rows_per_tile;
+    oy = origins[2 * t];
+    ox = origins[2 * t + 1];
+  }
+  const float hy = float(origins != nullptr ? hg : H), wx = float(origins != nullptr ? wg : W);
   const float coords[3] = {2.f * ((float(local_r / (H * W)) + 0.5f) / float(T)) - 1.f,
-                           2.f * ((float((local_r / W) % H) + 0.5f) / float(H)) - 1.f,
-                           2.f * ((float(local_r % W) + 0.5f) / float(W)) - 1.f};
+                           2.f * ((float(oy + (local_r / W) % H) + 0.5f) / hy) - 1.f,
+                           2.f * ((float(ox + local_r % W) + 0.5f) / wx) - 1.f};
   constexpr float two_pi = 6.2831853071795864769f;
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
@@ -509,9 +518,10 @@ __global__ void extract_tiles_kernel(const void* __restrict__ raw_src, int valid
 
 }
 
-void launch_build_rope(int B, int T, int H, int W, float2* rope, std::int32_t* segs, cudaStream_t stream) {
+void launch_build_rope(int B, int T, int H, int W, float2* rope, std::int32_t* segs, cudaStream_t stream,
+                       const int* origins, int hg, int wg) {
   const std::size_t total_rows = std::size_t(B) * (T * H * W + k_dec_suffix_tokens);
-  build_rope_kernel<<<blocks_for(total_rows + 1, 256), 256, 0, stream>>>(B, T, H, W, rope, segs);
+  build_rope_kernel<<<blocks_for(total_rows + 1, 256), 256, 0, stream>>>(B, T, H, W, rope, segs, origins, hg, wg);
   CUDA_CHECK(cudaGetLastError());
 }
 
