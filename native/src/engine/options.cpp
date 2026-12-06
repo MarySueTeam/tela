@@ -18,22 +18,13 @@ using parse::ascii_lower;
 using parse::fail;
 using parse::named;
 using parse::number;
+using parse::positive;
+using parse::set_path;
 using parse::split;
+using parse::split_pair;
 using parse::toggle;
 using parse::trim;
 using parse::vram_budget_bytes;
-
-template <class T = float>
-T positive(std::string_view key, std::string_view value, std::string_view text) {
-  const T parsed = number<T>(key, value, text);
-  if (parsed <= T(0)) fail(key, value, "must be positive");
-  return parsed;
-}
-
-void set_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
-  if (value.empty()) fail(key, value, "is empty");
-  target = value;
-}
 
 void apply_lora(Options& opts, std::string_view key, std::string_view value, bool& has_loras) {
   if (value == "none" || value == "off") {
@@ -67,30 +58,31 @@ void apply_quant(Options& opts, std::string_view value) {
   const std::string part = ascii_lower(value.substr(0, eq));
   const std::string type = ascii_lower(value.substr(eq + 1));
 
+  static constexpr std::pair<std::string_view, std::pair<linear::Format, linear::Path>> k_dit[] = {
+      {"bf16", {linear::Format::bf16, linear::Path::base}},
+      {"int8", {linear::Format::int8, linear::Path::base}},
+      {"w4a4", {linear::Format::int4, linear::Path::base}},
+      {"w4a8", {linear::Format::int4, linear::Path::w4a8}},
+      {"nvfp4", {linear::Format::nvfp4, linear::Path::base}},
+      {"nvfp4a8", {linear::Format::nvfp4, linear::Path::w4a8}},
+  };
+  static constexpr std::pair<std::string_view, attn::Path> k_attn[] = {
+      {"fp4", attn::Path::mma_fp4}, {"fp8", attn::Path::mma_fp8}, {"int8", attn::Path::mma_int8},
+  };
+  static constexpr std::pair<std::string_view, attn::Path> k_attn_dense[] = {
+      {"f16", attn::Path::mma_int8_f16}, {"fp4", attn::Path::mma_fp4},
+      {"fp8", attn::Path::mma_fp8}, {"int8", attn::Path::mma_int8},
+  };
+
   if (part == "dit") {
-    if (type == "bf16") { opts.overrides.weights = linear::Format::bf16; opts.overrides.linear = linear::Path::base; }
-    else if (type == "int8") { opts.overrides.weights = linear::Format::int8; opts.overrides.linear = linear::Path::base; }
-    else if (type == "w4a4") { opts.overrides.weights = linear::Format::int4; opts.overrides.linear = linear::Path::base; }
-    else if (type == "w4a8") { opts.overrides.weights = linear::Format::int4; opts.overrides.linear = linear::Path::w4a8; }
-    else if (type == "nvfp4") { opts.overrides.weights = linear::Format::nvfp4; opts.overrides.linear = linear::Path::base; }
-    else if (type == "nvfp4a8") { opts.overrides.weights = linear::Format::nvfp4; opts.overrides.linear = linear::Path::w4a8; }
-    else fail("quant", value, "dit must be one of bf16 int8 w4a4 w4a8 nvfp4 nvfp4a8");
+    const auto [fmt, path] = named("quant", value, k_dit, type);
+    opts.overrides.weights = fmt, opts.overrides.linear = path;
   } else if (part == "attn") {
-    if (type == "fp4") opts.overrides.dense = opts.overrides.sparse = attn::Path::mma_fp4;
-    else if (type == "fp8") opts.overrides.dense = opts.overrides.sparse = attn::Path::mma_fp8;
-    else if (type == "int8") opts.overrides.dense = opts.overrides.sparse = attn::Path::mma_int8;
-    else fail("quant", value, "attn must be one of fp4 fp8 int8");
+    opts.overrides.dense = opts.overrides.sparse = named("quant", value, k_attn, type);
   } else if (part == "attn-dense") {
-    if (type == "f16") opts.overrides.dense = attn::Path::mma_int8_f16;
-    else if (type == "fp4") opts.overrides.dense = attn::Path::mma_fp4;
-    else if (type == "fp8") opts.overrides.dense = attn::Path::mma_fp8;
-    else if (type == "int8") opts.overrides.dense = attn::Path::mma_int8;
-    else fail("quant", value, "attn-dense must be one of f16 fp4 fp8 int8");
+    opts.overrides.dense = named("quant", value, k_attn_dense, type);
   } else if (part == "attn-sparse") {
-    if (type == "int8") opts.overrides.sparse = attn::Path::mma_int8;
-    else if (type == "fp4") opts.overrides.sparse = attn::Path::mma_fp4;
-    else if (type == "fp8") opts.overrides.sparse = attn::Path::mma_fp8;
-    else fail("quant", value, "attn-sparse must be one of fp4 fp8 int8");
+    opts.overrides.sparse = named("quant", value, k_attn, type);
   } else if (part == "text") {
     opts.text_quant = type;
     opts.has_explicit_text_quant = (type != "auto");
@@ -100,12 +92,7 @@ void apply_quant(Options& opts, std::string_view value) {
 }
 
 void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
-  const std::size_t equals = pair.find('=');
-  const std::string_view raw_key = pair.substr(0, equals);
-  const std::string_view value = equals == std::string_view::npos ? "" : pair.substr(equals + 1);
-  std::string norm(raw_key);
-  std::replace(norm.begin(), norm.end(), '_', '-');
-
+  auto [norm, value, has_eq] = split_pair(pair);
   if (norm == "reset") {
     if (value.empty() || value == "on" || value == "1" || value == "true") {
       opts = Options{};
@@ -127,8 +114,7 @@ void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
     return;
   }
   if (apply_option(opts, norm, value, has_loras)) return;
-  if (equals == std::string_view::npos) opts.extra.push_back(std::move(norm));
-  else opts.extra.push_back(norm + "=" + std::string(value));
+  opts.extra.push_back(has_eq ? (norm + "=" + std::string(value)) : std::move(norm));
 }
 
 }
@@ -161,17 +147,18 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
   if (norm == "capture-hessians") { set_path(opts.capture_hessians, norm, value); return true; }
   if (norm == "lora") { apply_lora(opts, norm, value, has_loras); return true; }
   if (norm == "format") {
-    const std::string low = ascii_lower(value);
-    if (low == "int4") opts.quantize_format = linear::Format::int4;
-    else if (low == "nvfp4") opts.quantize_format = linear::Format::nvfp4;
-    else fail(norm, value, "must be one of int4 nvfp4");
+    static constexpr std::pair<std::string_view, linear::Format> k_formats[] = {
+        {"int4", linear::Format::int4}, {"nvfp4", linear::Format::nvfp4},
+    };
+    opts.quantize_format = named(norm, value, k_formats, ascii_lower(value));
     return true;
   }
   if (norm == "hadamard") {
-    const std::string low = ascii_lower(value);
-    if (low.empty() || low == "16" || low == "on" || low == "1" || low == "true") opts.is_nvfp4_hadamard = true;
-    else if (low == "none" || low == "off" || low == "0" || low == "false") opts.is_nvfp4_hadamard = false;
-    else fail(norm, value, "must be one of 16 none on off");
+    static constexpr std::pair<std::string_view, bool> k_hadamard[] = {
+        {"", true}, {"16", true}, {"on", true}, {"1", true}, {"true", true},
+        {"none", false}, {"off", false}, {"0", false}, {"false", false},
+    };
+    opts.is_nvfp4_hadamard = named(norm, value, k_hadamard, ascii_lower(value));
     return true;
   }
   if (norm == "device") {
@@ -196,11 +183,11 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     return true;
   }
   if (norm == "preview") {
-    const std::string mode = ascii_lower(value);
-    if (mode == "auto") opts.preview = PreviewMode::auto_;
-    else if (mode.empty() || mode == "on" || mode == "1" || mode == "true") opts.preview = PreviewMode::on;
-    else if (mode == "off" || mode == "0" || mode == "false") opts.preview = PreviewMode::off;
-    else fail(norm, value, "wanted auto, on, or off");
+    static constexpr std::pair<std::string_view, PreviewMode> k_preview[] = {
+        {"auto", PreviewMode::auto_}, {"", PreviewMode::on}, {"on", PreviewMode::on}, {"1", PreviewMode::on},
+        {"true", PreviewMode::on}, {"off", PreviewMode::off}, {"0", PreviewMode::off}, {"false", PreviewMode::off},
+    };
+    opts.preview = named(norm, value, k_preview, ascii_lower(value));
     return true;
   }
   if (norm == "residency") { opts.overrides.residency = named(norm, value, gpu::residency_names); return true; }

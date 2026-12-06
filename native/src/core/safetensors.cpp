@@ -111,33 +111,29 @@ bool is_safe_relative_shard(const std::string& name) {
 }
 
 fs::path resolve_checkpoint_dir(const fs::path& dir, bool allow_transformer_subdir) {
-  for (const char* name : {"diffusion_pytorch_model.safetensors.index.json", "model.safetensors.index.json"}) {
-    const fs::path cand = dir / name;
-    if (fs::is_regular_file(cand)) return cand;
-  }
+  auto find_named = [&](std::initializer_list<const char*> names) -> fs::path {
+    for (const char* name : names)
+      if (const fs::path cand = dir / name; fs::is_regular_file(cand)) return cand;
+    return {};
+  };
+  if (auto hit = find_named({"diffusion_pytorch_model.safetensors.index.json", "model.safetensors.index.json"}); !hit.empty())
+    return hit;
 
-  std::vector<fs::path> index_files;
-  std::vector<fs::path> single_files;
+  std::vector<fs::path> index_files, single_files;
   for (const auto& entry : fs::directory_iterator(dir)) {
     if (!entry.is_regular_file()) continue;
     const std::string fname = entry.path().filename().string();
     if (fname.ends_with(k_index_suffix)) index_files.push_back(entry.path());
     else if (fname.ends_with(k_safetensors_suffix)) single_files.push_back(entry.path());
   }
-  std::sort(index_files.begin(), index_files.end());
   if (index_files.size() == 1) return index_files[0];
   if (index_files.size() > 1) fail(dir, "ambiguous .safetensors.index.json files in directory");
 
-  for (const char* name : {"diffusion_pytorch_model.safetensors", "model.safetensors"}) {
-    const fs::path cand = dir / name;
-    if (fs::is_regular_file(cand)) return cand;
-  }
-  std::sort(single_files.begin(), single_files.end());
+  if (auto hit = find_named({"diffusion_pytorch_model.safetensors", "model.safetensors"}); !hit.empty()) return hit;
   if (single_files.size() == 1) return single_files[0];
 
   if (allow_transformer_subdir) {
-    const fs::path sub = dir / "transformer";
-    if (fs::is_directory(sub)) return resolve_checkpoint_dir(sub, false);
+    if (const fs::path sub = dir / "transformer"; fs::is_directory(sub)) return resolve_checkpoint_dir(sub, false);
   }
   fail(dir, "directory contains no .safetensors or .safetensors.index.json");
 }
@@ -469,8 +465,11 @@ std::string format_shape(std::span<const std::int64_t> shape) {
   return out;
 }
 
-bool same_shape(const std::vector<std::int64_t>& a, std::span<const std::int64_t> b) {
-  return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
+void check_shape(const Safetensors& file, std::string_view name, const TensorView& view,
+                 std::span<const std::int64_t> shape) {
+  if (view.shape.size() != shape.size() || !std::equal(view.shape.begin(), view.shape.end(), shape.begin()))
+    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has shape " +
+                             format_shape(view.shape) + ", expected " + format_shape(shape));
 }
 }
 
@@ -480,9 +479,7 @@ const TensorView& expect_tensor(const Safetensors& file, std::string_view name, 
   if (view.dtype != dtype)
     throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has dtype " +
                              dtype_name(view.dtype) + ", expected " + dtype_name(dtype));
-  if (!same_shape(view.shape, shape))
-    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has shape " +
-                             format_shape(view.shape) + ", expected " + format_shape(shape));
+  check_shape(file, name, view, shape);
   return view;
 }
 
@@ -492,9 +489,7 @@ const TensorView& expect_float(const Safetensors& file, std::string_view name,
   if (view.dtype != Dtype::f32 && view.dtype != Dtype::bf16 && view.dtype != Dtype::f16)
     throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has non-float dtype " +
                              dtype_name(view.dtype));
-  if (!same_shape(view.shape, shape))
-    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has shape " +
-                             format_shape(view.shape) + ", expected " + format_shape(shape));
+  check_shape(file, name, view, shape);
   return view;
 }
 

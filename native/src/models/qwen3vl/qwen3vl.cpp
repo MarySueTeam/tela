@@ -342,10 +342,10 @@ linear::Weight prepare_w4a8_weight(nn::Ctx& c, const linear::Weight& w, bool pre
   return out;
 }
 
-template <class LayerT, class QkvFn, class OFn, class GateUpFn, class DownFn>
-void run_lm_layer(nn::Ctx& c, int index, const Config& cfg, const LayerT& w, const Rows& r, float*,
+template <class LayerT, class PrepFn, class NormProjFn, class ProjAddFn>
+void run_lm_layer(nn::Ctx& c, int index, const Config& cfg, const LayerT& w, const Rows& r,
                   __nv_bfloat16* prefix_kv, const AttnCapture* capture, int attn_chunk, int mlp_chunk_rows,
-                  bool is_single_kv_slot, QkvFn&& run_qkv, OFn&& run_o, GateUpFn&& run_gate_up, DownFn&& run_down,
+                  bool is_single_kv_slot, PrepFn&& prep, NormProjFn&& norm_proj, ProjAddFn&& proj_add,
                   const detail::ActObserver* obs = nullptr) {
   if (r.rows <= 0) return;
   const int a_step = std::max(attn_chunk, 1), m_step = std::max(mlp_chunk_rows, 1);
@@ -354,172 +354,72 @@ void run_lm_layer(nn::Ctx& c, int index, const Config& cfg, const LayerT& w, con
     auto attn_scope = c.scope();
     auto qkv = c.alloc<__nv_bfloat16>(r.rows, cfg.qkv_rows());
     auto attn = c.alloc<__nv_bfloat16>(r.rows, cfg.q_dim());
-    run_qkv(qkv, a_step);
+    {
+      auto sc = c.scope();
+      const linear::Weight qkv_w = prep(w.qkv);
+      for (int begin = 0; begin < r.rows; begin += a_step) {
+        auto step = c.scope();
+        const int n = std::min(a_step, r.rows - begin);
+        norm_proj(qkv_w, w.ln1, begin, n, 0, c.is_measuring() ? nullptr : qkv.slice(begin, n).data, false);
+      }
+    }
     attend_lm(c, is_single_kv_slot ? 0 : index, index, cfg, w.q_norm, w.k_norm, r, qkv, attn, prefix_kv, capture);
     if (observe && !c.is_measuring()) obs->observe(obs->ctx, index, 1, attn.data, r.rows, cfg.q_dim(), c.stream);
-    run_o(attn, a_step);
+    {
+      auto sc = c.scope();
+      const linear::Weight o_w = prep(w.o);
+      for (int begin = 0; begin < r.rows; begin += a_step) {
+        auto step = c.scope();
+        const int n = std::min(a_step, r.rows - begin);
+        proj_add(o_w, c.is_measuring() ? nullptr : attn.slice(begin, n).data, begin, n, cfg.q_dim(), false);
+      }
+    }
   }
   for (int begin = 0; begin < r.rows; begin += m_step) {
     auto step = c.scope();
     const int n = std::min(m_step, r.rows - begin);
     auto act = c.alloc<__nv_bfloat16>(n, cfg.ffn);
-    run_gate_up(begin, n, act);
+    {
+      auto gate_sc = c.scope();
+      norm_proj(prep(w.gate_up), w.ln2, begin, n, 2, act.data, true);
+    }
     if (observe && !c.is_measuring()) obs->observe(obs->ctx, index, 3, act.data, n, cfg.ffn, c.stream);
-    run_down(begin, n, act);
+    {
+      auto down_sc = c.scope();
+      proj_add(prep(w.down), act.data, begin, n, cfg.ffn, true);
+    }
   }
 }
 
-void forward_lm_layer_bf16_impl(nn::Ctx& c, int index, const Config& cfg, const Layer& w, const Rows& r, float* h,
-                                __nv_bfloat16* prefix_kv, const AttnCapture* capture, int attn_chunk,
-                                int mlp_chunk_rows, bool is_single_kv_slot) {
-  auto lin_add = [&](int begin, int n, const __nv_bfloat16* x, int cols, const linear::Weight& lw) {
-    auto delta = c.alloc<__nv_bfloat16>(n, cfg.hidden);
-    if (!c.is_measuring()) {
-      linear::bf16::multiply({x, nullptr, n, cols}, lw, delta.data, c.stream);
-      add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
-    }
-  };
-  run_lm_layer(
-      c, index, cfg, w, r, h, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot,
-      [&](nn::Tensor<__nv_bfloat16> qkv, int a_step) {
-        for (int begin = 0; begin < r.rows; begin += a_step) {
-          auto step = c.scope();
-          const int n = std::min(a_step, r.rows - begin);
-          auto normed = c.alloc<__nv_bfloat16>(n, cfg.hidden);
-          if (!c.is_measuring()) {
-            rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, w.ln1, n, cfg.hidden, cfg.rms_eps, normed.data, c.stream);
-            linear::bf16::multiply({normed.data, nullptr, n, cfg.hidden}, w.qkv, qkv.slice(begin, n).data, c.stream);
-          }
-        }
-      },
-      [&](nn::Tensor<__nv_bfloat16> attn, int a_step) {
-        for (int begin = 0; begin < r.rows; begin += a_step) {
-          auto step = c.scope();
-          const int n = std::min(a_step, r.rows - begin);
-          lin_add(begin, n, attn.slice(begin, n).data, cfg.q_dim(), w.o);
-        }
-      },
-      [&](int begin, int n, nn::Tensor<__nv_bfloat16> act) {
-        auto gate_sc = c.scope();
-        auto normed = c.alloc<__nv_bfloat16>(n, cfg.hidden);
-        auto gate_up = c.alloc<__nv_bfloat16>(n, 2 * cfg.ffn);
-        if (!c.is_measuring()) {
-          rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, w.ln2, n, cfg.hidden, cfg.rms_eps, normed.data, c.stream);
-          linear::bf16::multiply({normed.data, nullptr, n, cfg.hidden}, w.gate_up, gate_up.data, c.stream);
-          linear::bf16::quantize(linear::Input::swiglu, gate_up.data, n, cfg.ffn, act.data, c.stream);
-        }
-      },
-      [&](int begin, int n, nn::Tensor<__nv_bfloat16> act) {
-        auto down_sc = c.scope();
-        lin_add(begin, n, act.data, cfg.ffn, w.down);
-      });
-}
-
-void forward_lm_layer_w4a8(nn::Ctx& c, int index, const Config& cfg, const LayerW4A8& w, const Rows& r, float* h,
-                           __nv_bfloat16* prefix_kv, bool weights_prepared, const AttnCapture* capture, int attn_chunk,
-                           int mlp_chunk_rows, bool is_single_kv_slot) {
-  auto proj_norm = [&](const linear::Weight& iw, const __nv_bfloat16* ln, int begin, int n, __nv_bfloat16* dst, bool swiglu) {
-    auto normed = c.alloc<__nv_bfloat16>(n, cfg.hidden);
-    auto coded_ws = c.alloc_ws(linear::w4a8::coded_bytes(linear::Input::plain, n, cfg.hidden, iw.rank, iw.group_size));
-    if (!c.is_measuring()) {
-      rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, ln, n, cfg.hidden, cfg.rms_eps, normed.data, c.stream);
-      const linear::Coded xq = linear::w4a8::quantize(linear::Input::plain, normed.data, n, cfg.hidden, iw, coded_ws.data, c.stream);
-      if (swiglu) linear::w4a8::multiply_swiglu(xq, iw, dst, c.stream);
-      else linear::w4a8::multiply(xq, iw, dst, c.stream);
-    }
-  };
-  auto proj_add = [&](const linear::Weight& iw, const __nv_bfloat16* x, int begin, int n, int cols) {
-    auto coded_ws = c.alloc_ws(linear::w4a8::coded_bytes(linear::Input::plain, n, cols, iw.rank, iw.group_size));
-    auto delta = c.alloc<__nv_bfloat16>(n, cfg.hidden);
-    if (!c.is_measuring()) {
-      const linear::Coded xq = linear::w4a8::quantize(linear::Input::plain, x, n, cols, iw, coded_ws.data, c.stream);
-      linear::w4a8::multiply(xq, iw, delta.data, c.stream);
-      add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
-    }
-  };
-  run_lm_layer(
-      c, index, cfg, w, r, h, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot,
-      [&](nn::Tensor<__nv_bfloat16> qkv, int a_step) {
-        auto sc = c.scope();
-        const linear::Weight iw = prepare_w4a8_weight(c, w.qkv, weights_prepared);
-        for (int begin = 0; begin < r.rows; begin += a_step) {
-          auto step = c.scope();
-          const int n = std::min(a_step, r.rows - begin);
-          proj_norm(iw, w.ln1, begin, n, c.is_measuring() ? nullptr : qkv.slice(begin, n).data, false);
-        }
-      },
-      [&](nn::Tensor<__nv_bfloat16> attn, int a_step) {
-        auto sc = c.scope();
-        const linear::Weight iw = prepare_w4a8_weight(c, w.o, weights_prepared);
-        for (int begin = 0; begin < r.rows; begin += a_step) {
-          auto step = c.scope();
-          const int n = std::min(a_step, r.rows - begin);
-          proj_add(iw, c.is_measuring() ? nullptr : attn.slice(begin, n).data, begin, n, cfg.q_dim());
-        }
-      },
-      [&](int begin, int n, nn::Tensor<__nv_bfloat16> act) {
-        auto gate_sc = c.scope();
-        proj_norm(prepare_w4a8_weight(c, w.gate_up, weights_prepared), w.ln2, begin, n, act.data, true);
-      },
-      [&](int begin, int n, nn::Tensor<__nv_bfloat16> act) {
-        auto down_sc = c.scope();
-        proj_add(prepare_w4a8_weight(c, w.down, weights_prepared), act.data, begin, n, cfg.ffn);
-      });
-}
-
 template <class LayerT>
-void forward_lm_layer_impl(nn::Ctx& c, int index, const Config& cfg, const LayerT& w, const Rows& r, float* h,
+void forward_lm_layer_int8(nn::Ctx& c, int index, const Config& cfg, const LayerT& w, const Rows& r, float* h,
                            __nv_bfloat16* prefix_kv, const AttnCapture* capture, int attn_chunk, int mlp_chunk_rows,
                            bool is_single_kv_slot, const detail::ActObserver* obs = nullptr) {
   const bool observe = (obs != nullptr && obs->observe != nullptr);
-  auto norm_proj = [&](const linear::Weight& iw, const __nv_bfloat16* ln, int begin, int n, int obs_id,
-                       __nv_bfloat16* dst, bool swiglu) {
-    if (observe) {
-      auto obs_sc = c.scope();
-      auto normed = c.alloc<__nv_bfloat16>(n, cfg.hidden);
-      if (!c.is_measuring()) {
-        rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, ln, n, cfg.hidden, cfg.rms_eps, normed.data, c.stream);
-        obs->observe(obs->ctx, index, obs_id, normed.data, n, cfg.hidden, c.stream);
-      }
-    }
-    auto coded_ws = c.alloc_ws(linear::int8::coded_bytes(linear::Input::plain, n, cfg.hidden));
-    if (!c.is_measuring()) {
-      const linear::Coded xq = rms_norm_quantize_int8(h + std::size_t(begin) * cfg.hidden, ln, n, cfg.hidden,
-                                                      cfg.rms_eps, coded_ws.data, c.stream);
-      if (swiglu) linear::int8::multiply_swiglu(xq, iw, dst, c.stream);
-      else linear::int8::multiply(xq, iw, dst, c.stream);
-    }
-  };
   run_lm_layer(
-      c, index, cfg, w, r, h, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot,
-      [&](nn::Tensor<__nv_bfloat16> qkv, int a_step) {
-        auto sc = c.scope();
-        const linear::Weight iw = materialize_weight(c, w.qkv);
-        for (int begin = 0; begin < r.rows; begin += a_step) {
-          auto step = c.scope();
-          const int n = std::min(a_step, r.rows - begin);
-          norm_proj(iw, w.ln1, begin, n, 0, c.is_measuring() ? nullptr : qkv.slice(begin, n).data, false);
+      c, index, cfg, w, r, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot,
+      [&](const auto& lw) { return materialize_weight(c, lw); },
+      [&](const linear::Weight& iw, const __nv_bfloat16* ln, int begin, int n, int obs_id, __nv_bfloat16* dst,
+          bool swiglu) {
+        if (observe) {
+          auto obs_sc = c.scope();
+          auto normed = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+          if (!c.is_measuring()) {
+            rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, ln, n, cfg.hidden, cfg.rms_eps, normed.data, c.stream);
+            obs->observe(obs->ctx, index, obs_id, normed.data, n, cfg.hidden, c.stream);
+          }
+        }
+        auto coded_ws = c.alloc_ws(linear::int8::coded_bytes(linear::Input::plain, n, cfg.hidden));
+        if (!c.is_measuring()) {
+          const linear::Coded xq = rms_norm_quantize_int8(h + std::size_t(begin) * cfg.hidden, ln, n, cfg.hidden,
+                                                          cfg.rms_eps, coded_ws.data, c.stream);
+          if (swiglu) linear::int8::multiply_swiglu(xq, iw, dst, c.stream);
+          else linear::int8::multiply(xq, iw, dst, c.stream);
         }
       },
-      [&](nn::Tensor<__nv_bfloat16> attn, int a_step) {
-        auto sc = c.scope();
-        nn::Linear o_proj{.w = materialize_weight(c, w.o), .format = linear::Format::int8, .chunk_rows = 0};
-        for (int begin = 0; begin < r.rows; begin += a_step) {
-          auto step = c.scope();
-          const int n = std::min(a_step, r.rows - begin);
-          auto delta = o_proj(c, nn::Tensor<const __nv_bfloat16>(attn).slice(begin, n));
-          if (!c.is_measuring())
-            add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
-        }
-      },
-      [&](int begin, int n, nn::Tensor<__nv_bfloat16> act) {
-        auto gate_sc = c.scope();
-        norm_proj(materialize_weight(c, w.gate_up), w.ln2, begin, n, 2, act.data, true);
-      },
-      [&](int begin, int n, nn::Tensor<__nv_bfloat16> act) {
-        auto down_sc = c.scope();
-        nn::Linear down_proj{.w = materialize_weight(c, w.down), .format = linear::Format::int8, .chunk_rows = 0};
-        auto delta = down_proj(c, act);
+      [&](const linear::Weight& iw, const __nv_bfloat16* x, int begin, int n, int cols, bool) {
+        nn::Linear proj{.w = iw, .format = linear::Format::int8, .chunk_rows = 0};
+        auto delta = proj(c, nn::Tensor<const __nv_bfloat16>{x, n, cols});
         if (!c.is_measuring())
           add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
       },
@@ -565,55 +465,31 @@ void forward_lm_layer_nvfp4(nn::Ctx& c, int index, const Config& cfg, const Laye
                             __nv_bfloat16* prefix_kv, linear::Path proj_path, linear::Path down_path,
                             const AttnCapture* capture, int attn_chunk, int mlp_chunk_rows, bool is_single_kv_slot,
                             bool emulate = false) {
-  auto norm_proj = [&](const linear::Weight& lw, const __nv_bfloat16* ln, int begin, int n, __nv_bfloat16* dst, bool swiglu) {
-    auto normed = c.alloc<__nv_bfloat16>(n, cfg.hidden);
-    auto coded_ws = c.alloc_ws(linear::nvfp4::coded_bytes(linear::Input::plain, n, cfg.hidden, proj_path));
-    linear::Coded xq{.rows = n, .cols = cfg.hidden};
-    if (!c.is_measuring()) {
-      rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, ln, n, cfg.hidden, cfg.rms_eps, normed.data, c.stream);
-      xq = linear::nvfp4::quantize(linear::Input::plain, normed.data, n, cfg.hidden, coded_ws.data, c.stream,
-                                   lw.hadamard, lw.smooth_scale, proj_path);
-    }
-    run_nvfp4_gemm(c, xq, lw, dst, proj_path, swiglu, emulate);
-  };
-  auto proj_add = [&](const linear::Weight& lw, const __nv_bfloat16* x, int begin, int n, linear::Path path) {
-    auto coded_ws = c.alloc_ws(linear::nvfp4::coded_bytes(linear::Input::plain, n, lw.cols, path));
-    auto delta = c.alloc<__nv_bfloat16>(n, cfg.hidden);
-    linear::Coded xq{.rows = n, .cols = lw.cols};
-    if (!c.is_measuring())
-      xq = linear::nvfp4::quantize(linear::Input::plain, x, n, lw.cols, coded_ws.data, c.stream, lw.hadamard,
-                                   lw.smooth_scale, path);
-    run_nvfp4_gemm(c, xq, lw, delta.data, path, false, emulate);
-    if (!c.is_measuring())
-      add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
-  };
   run_lm_layer(
-      c, index, cfg, w, r, h, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot,
-      [&](nn::Tensor<__nv_bfloat16> qkv, int a_step) {
-        auto sc = c.scope();
-        const linear::Weight qkv_w = ensure_nvfp4_scales(c, w.qkv, w.scales_packed);
-        for (int begin = 0; begin < r.rows; begin += a_step) {
-          auto step = c.scope();
-          const int n = std::min(a_step, r.rows - begin);
-          norm_proj(qkv_w, w.ln1, begin, n, c.is_measuring() ? nullptr : qkv.slice(begin, n).data, false);
+      c, index, cfg, w, r, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot,
+      [&](const linear::Weight& lw) { return ensure_nvfp4_scales(c, lw, w.scales_packed); },
+      [&](const linear::Weight& lw, const __nv_bfloat16* ln, int begin, int n, int, __nv_bfloat16* dst, bool swiglu) {
+        auto normed = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+        auto coded_ws = c.alloc_ws(linear::nvfp4::coded_bytes(linear::Input::plain, n, cfg.hidden, proj_path));
+        linear::Coded xq{.rows = n, .cols = cfg.hidden};
+        if (!c.is_measuring()) {
+          rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, ln, n, cfg.hidden, cfg.rms_eps, normed.data, c.stream);
+          xq = linear::nvfp4::quantize(linear::Input::plain, normed.data, n, cfg.hidden, coded_ws.data, c.stream,
+                                       lw.hadamard, lw.smooth_scale, proj_path);
         }
+        run_nvfp4_gemm(c, xq, lw, dst, proj_path, swiglu, emulate);
       },
-      [&](nn::Tensor<__nv_bfloat16> attn, int a_step) {
-        auto sc = c.scope();
-        const linear::Weight o_w = ensure_nvfp4_scales(c, w.o, w.scales_packed);
-        for (int begin = 0; begin < r.rows; begin += a_step) {
-          auto step = c.scope();
-          const int n = std::min(a_step, r.rows - begin);
-          proj_add(o_w, c.is_measuring() ? nullptr : attn.slice(begin, n).data, begin, n, proj_path);
-        }
-      },
-      [&](int begin, int n, nn::Tensor<__nv_bfloat16> act) {
-        auto gate_sc = c.scope();
-        norm_proj(ensure_nvfp4_scales(c, w.gate_up, w.scales_packed), w.ln2, begin, n, act.data, true);
-      },
-      [&](int begin, int n, nn::Tensor<__nv_bfloat16> act) {
-        auto down_sc = c.scope();
-        proj_add(ensure_nvfp4_scales(c, w.down, w.scales_packed), act.data, begin, n, down_path);
+      [&](const linear::Weight& lw, const __nv_bfloat16* x, int begin, int n, int, bool is_down) {
+        const linear::Path path = is_down ? down_path : proj_path;
+        auto coded_ws = c.alloc_ws(linear::nvfp4::coded_bytes(linear::Input::plain, n, lw.cols, path));
+        auto delta = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+        linear::Coded xq{.rows = n, .cols = lw.cols};
+        if (!c.is_measuring())
+          xq = linear::nvfp4::quantize(linear::Input::plain, x, n, lw.cols, coded_ws.data, c.stream, lw.hadamard,
+                                       lw.smooth_scale, path);
+        run_nvfp4_gemm(c, xq, lw, delta.data, path, false, emulate);
+        if (!c.is_measuring())
+          add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
       });
 }
 
@@ -777,6 +653,17 @@ void append_clip_rows(Stack& s, const Tokens& t, const Config& cfg, const Clip& 
   }
 }
 
+void append_vkeep_slice(std::vector<std::uint8_t>& out, std::span<const std::uint8_t> keep, std::size_t expected,
+                        const char* kind) {
+  if (keep.empty()) {
+    out.insert(out.end(), expected, 1);
+  } else {
+    if (keep.size() != expected)
+      throw std::runtime_error(std::string("text encoder: ") + kind + " vision_keep size mismatch");
+    out.insert(out.end(), keep.begin(), keep.end());
+  }
+}
+
 std::vector<std::uint8_t> build_clip_vkeep(const Clip& clip, const Tokens& t, int spatial_merge) {
   if (std::none_of(clip.videos.begin(), clip.videos.end(), [](const Video& v) { return !v.vision_keep.empty(); }))
     return {};
@@ -788,12 +675,7 @@ std::vector<std::uint8_t> build_clip_vkeep(const Clip& clip, const Tokens& t, in
     std::size_t count = 0;
     for (std::size_t b = 0; b < blocks; ++b, ++g)
       count += std::size_t(t.grids[g].h / spatial_merge) * (t.grids[g].w / spatial_merge);
-    if (video.vision_keep.empty()) {
-      out.insert(out.end(), count, 1);
-    } else {
-      if (video.vision_keep.size() != count) throw std::runtime_error("text encoder: video vision_keep size mismatch");
-      out.insert(out.end(), video.vision_keep.begin(), video.vision_keep.end());
-    }
+    append_vkeep_slice(out, video.vision_keep, count, "video");
   }
   return out;
 }
@@ -832,13 +714,7 @@ std::vector<std::uint8_t> build_prefix_vkeep(std::span<const Picture> sheets, co
   out.reserve(head.vision.size());
   for (std::size_t i = 0; i < sheets.size(); ++i) {
     const std::size_t count = std::size_t(head.grids[i].h / spatial_merge) * (head.grids[i].w / spatial_merge);
-    if (sheets[i].vision_keep.empty()) {
-      out.insert(out.end(), count, 1);
-    } else {
-      if (sheets[i].vision_keep.size() != count)
-        throw std::runtime_error("text encoder: sheet vision_keep size mismatch");
-      out.insert(out.end(), sheets[i].vision_keep.begin(), sheets[i].vision_keep.end());
-    }
+    append_vkeep_slice(out, sheets[i].vision_keep, count, "sheet");
   }
   return out;
 }
@@ -876,8 +752,8 @@ std::size_t measure_lm_work(const Config& cfg, WeightPrecision precision, int ro
   nn::Ctx c = nn::Ctx::measure();
   const Rows r{.rows = rows};
   if (precision == WeightPrecision::bf16) {
-    forward_lm_layer_bf16_impl(c, 0, cfg, dummy_lm_layer<Layer>(cfg), r, nullptr, nullptr, nullptr, attn_chunk,
-                               mlp_chunk_rows, false);
+    forward_lm_layer_bf16(c, 0, cfg, dummy_lm_layer<Layer>(cfg), r, nullptr, nullptr, nullptr, attn_chunk,
+                          mlp_chunk_rows, false);
   } else if (is_nvfp4_precision(precision)) {
     LayerNvfp4 w = dummy_lm_layer<LayerNvfp4>(cfg);
     w.scales_packed = nvfp4_scales_packed;
@@ -894,12 +770,12 @@ std::size_t measure_lm_work(const Config& cfg, WeightPrecision precision, int ro
       if (w4a8_rank > 0) lw->lora_down = dummy_ptr;
       if (w4a8_has_smooth) lw->smooth_scale = dummy_ptr;
     }
-    forward_lm_layer_w4a8(c, 0, cfg, w, r, nullptr, nullptr, w4a8_prepared, nullptr, attn_chunk, mlp_chunk_rows, false);
+    forward_lm_layer(c, 0, cfg, w, r, nullptr, nullptr, w4a8_prepared, nullptr, attn_chunk, mlp_chunk_rows, false);
   } else if (precision == WeightPrecision::int4) {
-    forward_lm_layer_impl(c, 0, cfg, dummy_lm_layer<LayerW4>(cfg), r, nullptr, nullptr, nullptr, attn_chunk,
+    forward_lm_layer_int8(c, 0, cfg, dummy_lm_layer<LayerW4>(cfg), r, nullptr, nullptr, nullptr, attn_chunk,
                           mlp_chunk_rows, false, obs);
   } else {
-    forward_lm_layer_impl(c, 0, cfg, dummy_lm_layer<Layer>(cfg), r, nullptr, nullptr, nullptr, attn_chunk,
+    forward_lm_layer_int8(c, 0, cfg, dummy_lm_layer<Layer>(cfg), r, nullptr, nullptr, nullptr, attn_chunk,
                           mlp_chunk_rows, false, obs);
   }
   return std::max(c.total_bytes(), std::size_t(rows) * row_bytes_of(cfg));
@@ -1030,10 +906,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
         }
         cv.notify_all();
       }
-      if (used_mmap && e.file) {
-        e.file->advise_dontneed();
-        os::trim_working_set(std::size_t(256) << 20);
-      }
+      if (used_mmap && e.file) detail::release_checkpoint_pages(*e.file);
     } catch (...) {
       {
         std::lock_guard<std::mutex> lk(mu);
@@ -1114,10 +987,6 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
   const auto bf = [&](int id) { return reinterpret_cast<__nv_bfloat16*>(at(id)); };
   auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
   auto* const kv_ptr = bf(Layout::prefix_kv);
-  const bool bf16 = e.host.precision == WeightPrecision::bf16;
-  const bool w4 = e.host.precision == WeightPrecision::int4;
-  const bool w4a8 = e.host.precision == WeightPrecision::w4a8;
-  const bool nvfp4 = is_nvfp4_precision(e.host.precision);
   const detail::ActObserver* obs = e.act_observer.observe ? &e.act_observer : nullptr;
   const std::size_t lm_bytes = l.slots[Layout::lm_work].bytes;
   std::byte* const lm_base = at(Layout::lm_work);
@@ -1131,26 +1000,27 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
 
   const auto exec_layer = [&](int layer, const std::byte* slot) {
     nn::Ctx ctx = nn::Ctx::over(lm_base, lm_bytes, stream);
-    if (bf16) {
-      forward_lm_layer_bf16_impl(ctx, layer, cfg, layer_bf16_at(slot, cfg), rows, h_ptr, kv_ptr, cap, plan.attn_chunk,
-                                 plan.mlp_chunk_rows, plan.is_single_kv_slot);
-    } else if (nvfp4) {
+    const WeightPrecision prec = e.host.precision;
+    if (prec == WeightPrecision::bf16) {
+      forward_lm_layer_bf16(ctx, layer, cfg, layer_bf16_at(slot, cfg), rows, h_ptr, kv_ptr, cap, plan.attn_chunk,
+                            plan.mlp_chunk_rows, plan.is_single_kv_slot);
+    } else if (is_nvfp4_precision(prec)) {
       forward_lm_layer_nvfp4(
           ctx, layer, cfg,
           layer_nvfp4_at(slot, e.host.nvfp4_hadamard, e.host.nvfp4_scales_packed, e.host.nvfp4_has_pre_scale, cfg),
           rows, h_ptr, kv_ptr, e.nvfp4_proj_path, e.nvfp4_down_path, cap, plan.attn_chunk, plan.mlp_chunk_rows,
           plan.is_single_kv_slot, e.emulate_nvfp4);
-    } else if (w4a8) {
-      forward_lm_layer_w4a8(ctx, layer, cfg,
-                            layer_w4a8_at(slot, e.host.w4a8_group_size, e.host.w4a8_rank, e.host.w4a8_has_smooth,
-                                          e.host.w4a8_weights_prepared, cfg),
-                            rows, h_ptr, kv_ptr, e.host.w4a8_weights_prepared, cap, plan.attn_chunk,
-                            plan.mlp_chunk_rows, plan.is_single_kv_slot);
-    } else if (w4) {
-      forward_lm_layer_impl(ctx, layer, cfg, layer_w4_at(slot, cfg), rows, h_ptr, kv_ptr, cap, plan.attn_chunk,
+    } else if (prec == WeightPrecision::w4a8) {
+      forward_lm_layer(ctx, layer, cfg,
+                       layer_w4a8_at(slot, e.host.w4a8_group_size, e.host.w4a8_rank, e.host.w4a8_has_smooth,
+                                     e.host.w4a8_weights_prepared, cfg),
+                       rows, h_ptr, kv_ptr, e.host.w4a8_weights_prepared, cap, plan.attn_chunk,
+                       plan.mlp_chunk_rows, plan.is_single_kv_slot);
+    } else if (prec == WeightPrecision::int4) {
+      forward_lm_layer_int8(ctx, layer, cfg, layer_w4_at(slot, cfg), rows, h_ptr, kv_ptr, cap, plan.attn_chunk,
                             plan.mlp_chunk_rows, plan.is_single_kv_slot, obs);
     } else {
-      forward_lm_layer_impl(ctx, layer, cfg, layer_at(slot, cfg), rows, h_ptr, kv_ptr, cap, plan.attn_chunk,
+      forward_lm_layer_int8(ctx, layer, cfg, layer_at(slot, cfg), rows, h_ptr, kv_ptr, cap, plan.attn_chunk,
                             plan.mlp_chunk_rows, plan.is_single_kv_slot, obs);
     }
     if (layer < cfg.deepstack_count && !s.vision.empty()) {
@@ -1500,21 +1370,58 @@ void run_vision(Ring& ring, const Config& cfg, std::span<const Span> spans, void
 void forward_lm_layer(nn::Ctx& c, int index, const Config& cfg, const Layer& w, const Rows& rows, float* h,
                       __nv_bfloat16* prefix_kv, const AttnCapture* capture, int attn_chunk, int mlp_chunk_rows,
                       bool is_single_kv_slot) {
-  forward_lm_layer_impl(c, index, cfg, w, rows, h, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot);
+  forward_lm_layer_int8(c, index, cfg, w, rows, h, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot);
 }
 
 void forward_lm_layer_bf16(nn::Ctx& c, int index, const Config& cfg, const Layer& w, const Rows& rows, float* h,
                            __nv_bfloat16* prefix_kv, const AttnCapture* capture, int attn_chunk, int mlp_chunk_rows,
                            bool is_single_kv_slot) {
-  forward_lm_layer_bf16_impl(c, index, cfg, w, rows, h, prefix_kv, capture, attn_chunk, mlp_chunk_rows,
-                             is_single_kv_slot);
+  run_lm_layer(
+      c, index, cfg, w, rows, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot,
+      [](const linear::Weight& lw) { return lw; },
+      [&](const linear::Weight& lw, const __nv_bfloat16* ln, int begin, int n, int, __nv_bfloat16* dst, bool swiglu) {
+        auto normed = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+        auto gate_up = swiglu ? c.alloc<__nv_bfloat16>(n, 2 * cfg.ffn) : nn::Tensor<__nv_bfloat16>{};
+        if (!c.is_measuring()) {
+          rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, ln, n, cfg.hidden, cfg.rms_eps, normed.data, c.stream);
+          linear::bf16::multiply({normed.data, nullptr, n, cfg.hidden}, lw, swiglu ? gate_up.data : dst, c.stream);
+          if (swiglu) linear::bf16::quantize(linear::Input::swiglu, gate_up.data, n, cfg.ffn, dst, c.stream);
+        }
+      },
+      [&](const linear::Weight& lw, const __nv_bfloat16* x, int begin, int n, int cols, bool) {
+        auto delta = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+        if (!c.is_measuring()) {
+          linear::bf16::multiply({x, nullptr, n, cols}, lw, delta.data, c.stream);
+          add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
+        }
+      });
 }
 
 void forward_lm_layer(nn::Ctx& c, int index, const Config& cfg, const LayerW4A8& w, const Rows& rows, float* h,
                       __nv_bfloat16* prefix_kv, bool weights_prepared, const AttnCapture* capture, int attn_chunk,
                       int mlp_chunk_rows, bool is_single_kv_slot) {
-  forward_lm_layer_w4a8(c, index, cfg, w, rows, h, prefix_kv, weights_prepared, capture, attn_chunk, mlp_chunk_rows,
-                        is_single_kv_slot);
+  run_lm_layer(
+      c, index, cfg, w, rows, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot,
+      [&](const linear::Weight& lw) { return prepare_w4a8_weight(c, lw, weights_prepared); },
+      [&](const linear::Weight& iw, const __nv_bfloat16* ln, int begin, int n, int, __nv_bfloat16* dst, bool swiglu) {
+        auto normed = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+        auto coded_ws = c.alloc_ws(linear::w4a8::coded_bytes(linear::Input::plain, n, cfg.hidden, iw.rank, iw.group_size));
+        if (!c.is_measuring()) {
+          rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, ln, n, cfg.hidden, cfg.rms_eps, normed.data, c.stream);
+          const linear::Coded xq = linear::w4a8::quantize(linear::Input::plain, normed.data, n, cfg.hidden, iw, coded_ws.data, c.stream);
+          if (swiglu) linear::w4a8::multiply_swiglu(xq, iw, dst, c.stream);
+          else linear::w4a8::multiply(xq, iw, dst, c.stream);
+        }
+      },
+      [&](const linear::Weight& iw, const __nv_bfloat16* x, int begin, int n, int cols, bool) {
+        auto coded_ws = c.alloc_ws(linear::w4a8::coded_bytes(linear::Input::plain, n, cols, iw.rank, iw.group_size));
+        auto delta = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+        if (!c.is_measuring()) {
+          const linear::Coded xq = linear::w4a8::quantize(linear::Input::plain, x, n, cols, iw, coded_ws.data, c.stream);
+          linear::w4a8::multiply(xq, iw, delta.data, c.stream);
+          add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
+        }
+      });
 }
 
 void forward_lm_layer(nn::Ctx& c, int index, const Config& cfg, const LayerNvfp4& w, const Rows& rows, float* h,

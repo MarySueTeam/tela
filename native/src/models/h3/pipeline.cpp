@@ -148,14 +148,8 @@ std::string identity_of(const model::Options& o) {
   if (o.is_vae_encode_int8) id += "|vae_enc_int8=1";
   if (o.vae_decode_precision == vae::DecodePrecision::int4) id += "|vae_dec=int4";
   else if (o.vae_decode_precision == vae::DecodePrecision::int8_bf16) id += "|vae_dec=int8_bf16";
-  switch (o.text_precision) {
-    case text_encoder::WeightPrecision::int4: id += "|text_int4=1"; break;
-    case text_encoder::WeightPrecision::w4a8: id += "|text=w4a8"; break;
-    case text_encoder::WeightPrecision::nvfp4: id += "|text=nvfp4"; break;
-    case text_encoder::WeightPrecision::nvfp4a8: id += "|text=nvfp4a8"; break;
-    case text_encoder::WeightPrecision::bf16: id += "|text=bf16"; break;
-    case text_encoder::WeightPrecision::int8: break;
-  }
+  static constexpr const char* k_text_tags[] = {"", "|text_int4=1", "|text=w4a8", "|text=nvfp4", "|text=nvfp4a8", "|text=bf16"};
+  id += k_text_tags[static_cast<std::size_t>(o.text_precision)];
   if (o.window_frames != 0) id += "|wf=" + std::to_string(o.window_frames);
   if (o.window_overlap != 0) id += "|wo=" + std::to_string(o.window_overlap);
   if (!o.codec_opsd.ref_mask.empty()) id += "|ref_mask=" + o.codec_opsd.ref_mask.string();
@@ -188,41 +182,11 @@ void clear_branches(model::Model& m) noexcept {
   m.branch_heap.release_va();
 }
 
-void resolve_vae_paths(model::Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae) {
-  opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false);
-  opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false);
-  if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::exists(opts.video_vae_decode))
-    opts.video_vae = opts.video_vae_decode;
-  if (include_image_vae) {
-    if (opts.image_vae == "auto") opts.image_vae = model::find_default_image_vae(roots);
-    else if (!opts.image_vae.empty()) opts.image_vae = parse::resolve_model(opts.image_vae, "vae", roots, "image_vae");
-  }
-  opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false);
-}
-
 void check_h3_files(const model::Options& opts, bool check_ref_lora = false) {
   engine::check_file(opts.checkpoint, "checkpoint");
   for (const lora::File& f : opts.loras) engine::check_file(f.path, "LoRA");
   if (!opts.dwd_adapter.empty()) engine::check_file(opts.dwd_adapter, "DWD adapter");
   if (check_ref_lora && !opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
-}
-
-engine::CodecPaths make_codec_paths(const model::Options& o, bool refmod_only = false) {
-  return {
-      .text_encoder = refmod_only ? fs::path{} : o.text_encoder,
-      .video_vae = o.video_vae,
-      .video_vae_decode = o.video_vae_decode,
-      .image_vae = refmod_only ? fs::path{} : o.image_vae,
-      .audio_vae = o.audio_vae,
-      .tokenizer = refmod_only ? fs::path{} : o.tokenizer,
-      .models = o.models,
-      .has_explicit_models = o.has_explicit_models,
-      .is_vae_encode_int8 = o.is_vae_encode_int8,
-      .vae_decode_precision = o.vae_decode_precision,
-      .text_precision = o.text_precision,
-      .vram_budget = o.vram_budget_bytes,
-      .is_preload_codecs = o.is_preload_codecs,
-  };
 }
 
 model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& overlay,
@@ -234,6 +198,35 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
           .vram_budget = o.vram_budget_bytes,
           .nvfp4_hadamard = o.is_nvfp4_hadamard,
           .on_calibrate = std::move(on_cal)};
+}
+
+void build_default_knots(model::Options& options) {
+  const char* source = "explicit --knots";
+  if (options.pack.knots.empty()) {
+    if (options.pack.sampler == model::Sampler::piflow) {
+      source = "--steps + --shift";
+      options.pack.knots = engine::piflow_sigmas(options.steps > 0 ? options.steps : 4, options.pack.shift_video);
+    } else if (options.steps > 0) {
+      source = "--steps + --shift";
+      options.pack.knots.reserve(std::size_t(options.steps) + 1);
+      const float s = options.pack.shift_video;
+      for (int i = 0; i < options.steps; ++i) {
+        const float t = 1.f - float(i) / float(options.steps);
+        options.pack.knots.push_back((s * t) / (1.f + (s - 1.f) * t));
+      }
+      options.pack.knots.push_back(0.f);
+    } else {
+      source = "default";
+      options.pack.knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
+    }
+  }
+  if (options.pack.knots.size() >= 2) {
+    const float sv = options.pack.shift_video, sa = options.pack.shift_audio;
+    const float s0 = options.pack.knots[0], s1 = options.pack.knots[1];
+    log("schedule", std::format("source={} steps={} shift={:g}/{:g} s0=({:.4f},{:.4f}) s1=({:.4f},{:.4f})",
+                                source, options.pack.knots.size() - 1, sv, sa,
+                                s0, model::shift_sigma(s0, sv, sa), s1, model::shift_sigma(s1, sv, sa)));
+  }
 }
 
 model::Options resolve_h3_options(model::Options options) {
@@ -262,7 +255,7 @@ model::Options resolve_h3_options(model::Options options) {
   }
   options.text_encoder = parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false);
   options.text_precision = model::resolve_text_precision(options, has_fp4);
-  resolve_vae_paths(options, roots, true);
+  model::resolve_vae_paths(options, roots, true);
   if (!options.tokenizer.empty())
     options.tokenizer = parse::resolve_model(options.tokenizer, "text_encoders", roots, "tokenizer");
   if (!options.dwd_adapter.empty()) {
@@ -277,32 +270,7 @@ model::Options resolve_h3_options(model::Options options) {
   for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), roots);
   if (!options.codec_opsd.lora.empty())
     options.codec_opsd.lora = parse::resolve_model(options.codec_opsd.lora, "loras", roots, "ref_lora");
-  const char* schedule_source = "explicit --knots";
-  if (options.pack.knots.empty()) {
-    if (options.pack.sampler == model::Sampler::piflow) {
-      schedule_source = "--steps + --shift";
-      options.pack.knots = engine::piflow_sigmas(options.steps > 0 ? options.steps : 4, options.pack.shift_video);
-    } else if (options.steps > 0) {
-      schedule_source = "--steps + --shift";
-      options.pack.knots.reserve(std::size_t(options.steps) + 1);
-      const float s = options.pack.shift_video;
-      for (int i = 0; i < options.steps; ++i) {
-        const float t = 1.f - float(i) / float(options.steps);
-        options.pack.knots.push_back((s * t) / (1.f + (s - 1.f) * t));
-      }
-      options.pack.knots.push_back(0.f);
-    } else {
-      schedule_source = "default";
-      options.pack.knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
-    }
-  }
-  if (options.pack.knots.size() >= 2) {
-    const float sv = options.pack.shift_video, sa = options.pack.shift_audio;
-    const float s0 = options.pack.knots[0], s1 = options.pack.knots[1];
-    log("schedule", std::format("source={} steps={} shift={:g}/{:g} s0=({:.4f},{:.4f}) s1=({:.4f},{:.4f})",
-                                schedule_source, options.pack.knots.size() - 1, sv, sa,
-                                s0, model::shift_sigma(s0, sv, sa), s1, model::shift_sigma(s1, sv, sa)));
-  }
+  build_default_knots(options);
   return options;
 }
 
@@ -330,6 +298,11 @@ std::size_t streamed_bytes(const model::Model& m) {
   return total;
 }
 
+void check_audio_fields(const float* audio, int samples, int rate, int channels) {
+  if (audio && (samples <= 0 || rate <= 0 || channels <= 0))
+    throw std::runtime_error("inputs: the audio has no samples, rate or channels");
+}
+
 void check_inputs(const h3_inputs& in) {
   if (in.request) return;
   const std::vector<h3_video> guides = engine::input_guides(in);
@@ -338,8 +311,7 @@ void check_inputs(const h3_inputs& in) {
     if (!g.rgb || g.frames <= 0 || g.width <= 0 || g.height <= 0)
       throw std::runtime_error(guides.size() == 1 ? "inputs: the guide is missing or empty"
                                                   : "inputs: guide " + std::to_string(i + 1) + " is missing or empty");
-    if (g.audio && (g.audio_samples <= 0 || g.audio_rate <= 0 || g.audio_channels <= 0))
-      throw std::runtime_error("inputs: the audio has no samples, rate or channels");
+    check_audio_fields(g.audio, g.audio_samples, g.audio_rate, g.audio_channels);
   }
   if (in.sheet_count < 0) throw std::runtime_error("inputs: sheet_count must be non-negative");
   if (in.sheet_count > 0 || in.sheet || in.sheet_width > 0 || in.sheet_height > 0) {
@@ -351,8 +323,7 @@ void check_inputs(const h3_inputs& in) {
                                                     : "inputs: sheet " + std::to_string(i + 1) + " is missing or empty");
   }
   if (!in.prompt) throw std::runtime_error("inputs: the prompt is missing");
-  if (in.audio && (in.audio_samples <= 0 || in.audio_rate <= 0 || in.audio_channels <= 0))
-    throw std::runtime_error("inputs: the audio has no samples, rate or channels");
+  check_audio_fields(in.audio, in.audio_samples, in.audio_rate, in.audio_channels);
   if (!std::isfinite(in.cfg_scale) || in.cfg_scale < 0.f)
     throw std::runtime_error("inputs: cfg_scale must be finite and >= 0");
 }
@@ -433,6 +404,19 @@ std::string format_window_blend(const engine::WindowBlend& b) {
   return "auto";
 }
 
+void apply_ref_mask_override(engine::Guide& g0, const fs::path& mask_path, int guide_frames, bool fill_cache) {
+  if (mask_path.empty()) return;
+  const auto rmask = engine::load_ref_mask(mask_path, g0.t, g0.h / 2, g0.w / 2, guide_frames);
+  for (std::size_t i = 0; i < std::min(rmask.size(), g0.keep.size()); ++i) {
+    if (!rmask[i]) continue;
+    if (fill_cache) {
+      if (!g0.keep[i]) g0.keep[i] = g0.cache[i] = 1;
+    } else {
+      g0.keep[i] = 1;
+    }
+  }
+}
+
 model::Request pack_with_pcrg(const engine::Encoded& encoded, const h3_inputs& eff, const engine::Geometry& geometry,
                               const model::Options& options) {
   engine::Encoded pruned = encoded;
@@ -460,12 +444,7 @@ model::Request pack_with_pcrg(const engine::Encoded& encoded, const h3_inputs& e
     std::copy(asgn.keep_mask.begin(), asgn.keep_mask.end(), g0.keep.begin() + std::size_t(tf) * cells);
     std::copy(asgn.cache_mask.begin(), asgn.cache_mask.end(), g0.cache.begin() + std::size_t(tf) * cells);
   }
-  if (!options.codec_opsd.ref_mask.empty()) {
-    const std::vector<std::uint8_t> rmask =
-        engine::load_ref_mask(options.codec_opsd.ref_mask, g0.t, ph, pw, geometry.guides[0].frames);
-    for (std::size_t i = 0; i < rmask.size(); ++i)
-      if (rmask[i] && !g0.keep[i]) g0.keep[i] = g0.cache[i] = 1;
-  }
+  apply_ref_mask_override(g0, options.codec_opsd.ref_mask, geometry.guides[0].frames, true);
   model::Request req = engine::pack(pruned, eff, options.pack);
   log("pcrg", std::format("grid={}x{} rho={:.2f} sigma={:.2f} keep={} ({:.1f}%) cache={} ({:.1f}%) prune={} ({:.1f}%) rows={} reusable_begin={}",
                           ph, pw, rho, sigma, asgn.keep_count, 100.0 * asgn.keep_count / cells,
@@ -486,12 +465,8 @@ model::Request pack_with_codec_gaze(const engine::Encoded& encoded, const engine
   }
   for (std::size_t i = 0; i < std::min(pruned.guides.size(), gazes.guides.size()); ++i)
     pruned.guides[i].keep = gazes.guides[i].keep;
-  if (!options.codec_opsd.ref_mask.empty() && pruned.guides.size() == 1) {
-    engine::Guide& g0 = pruned.guides[0];
-    const auto rmask = engine::load_ref_mask(options.codec_opsd.ref_mask, g0.t, g0.h / 2, g0.w / 2, geometry.guides[0].frames);
-    for (std::size_t i = 0; i < std::min(rmask.size(), g0.keep.size()); ++i)
-      if (rmask[i]) g0.keep[i] = 1;
-  }
+  if (pruned.guides.size() == 1)
+    apply_ref_mask_override(pruned.guides[0], options.codec_opsd.ref_mask, geometry.guides[0].frames, false);
   model::Request req = engine::pack(pruned, eff, options.pack);
   int sh_kept = 0, sh_tot = 0, gd_kept = 0, gd_tot = 0;
   for (const engine::Gaze& gz : gazes.sheets) sh_kept += gz.kept_count(), sh_tot += gz.total_count();
@@ -854,7 +829,7 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   engine::Codecs& ensure_codecs() {
-    if (!codecs_) codecs_ = std::make_unique<engine::Codecs>(make_codec_paths(options_));
+    if (!codecs_) codecs_ = std::make_unique<engine::Codecs>(model::make_codec_paths(options_));
     return *codecs_;
   }
 
@@ -1462,82 +1437,6 @@ void h3_quantize(const engine::Options& common, const fs::path& out_path, cudaSt
     model::export_self_contained_w4a4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
 }
 
-refmod::Item encode_refmod_source(const model::RefModSource& src, const model::Options& opts,
-                                  const model::RefModBuildConfig& cfg, const engine::Picture* mask_pic,
-                                  engine::Codecs& codecs, Arena& arena, cudaStream_t stream) {
-  refmod::Item item;
-  item.kind = src.kind, item.name = src.path.stem().string(), item.mode = "encode";
-  item.description = cfg.description, item.retention = std::clamp(cfg.retention, 0.0f, 1.0f);
-  item.concept_type =
-      cfg.concept_type.empty() ? (src.kind == refmod::Kind::audio ? "voice" : "generic") : cfg.concept_type;
-  if (src.kind == refmod::Kind::image) {
-    const engine::Picture pic = engine::read_picture(src.path);
-    const h3_picture view{pic.rgb.data(), pic.width, pic.height, src.megapixels};
-    h3_inputs in{};
-    in.sheet = view.rgb, in.sheet_width = view.width, in.sheet_height = view.height;
-    in.sheets = &view, in.sheet_count = 1, in.frames = 1;
-    engine::Sheet encoded = codecs.encode_sheets(in, engine::geometry(in, opts.pack), arena, stream).at(0);
-    item.t = 1, item.h = encoded.h, item.w = encoded.w, item.latent = std::move(encoded.latent), item.source = "image";
-  } else if (src.kind == refmod::Kind::video) {
-    const engine::Clip clip =
-        engine::read_clip(src.path, cfg.max_frames <= 0 ? 0 : engine::round_up_frames(cfg.max_frames));
-    const h3_video vid{clip.frames.data(), clip.count, clip.width, clip.height, 24.f, src.megapixels, nullptr, 0, 0, 0};
-    h3_inputs in{};
-    in.guides = &vid, in.guide_count = 1, in.frames = cfg.max_frames;
-    engine::Guide encoded = codecs.encode_guides(in, engine::geometry(in, opts.pack), arena, stream).at(0);
-    item.t = encoded.t, item.h = encoded.h, item.w = encoded.w, item.latent = std::move(encoded.latent), item.source = "video";
-  } else {
-    const engine::Pcm pcm = engine::read_pcm(src.path);
-    const int use_samples = std::min(pcm.count, std::max(1, int(std::llround(cfg.max_seconds * double(pcm.rate)))));
-    auto [latent, steps] = codecs.encode_audio_ref(pcm.samples.data(), use_samples, 2, pcm.rate, arena, stream);
-    item.t = steps, item.sample_rate = refmod::k_default_sample_rate, item.latent = std::move(latent);
-    item.source = "audio", item.source_shape = std::to_string(item.t);
-    return item;
-  }
-  item.source_shape = std::to_string(item.t) + "x" + std::to_string(item.h) + "x" + std::to_string(item.w);
-  if (mask_pic) refmod::apply_mask(item, mask_pic->rgb, mask_pic->width, mask_pic->height);
-  return item;
-}
-
-double parse_size_mp(std::string_view flag, std::string_view spec, std::string_view size_sv) {
-  const std::string low = parse::ascii_lower(size_sv);
-  if (low.ends_with("mp")) {
-    const double mp = parse::number<double>(flag, spec, std::string_view(low).substr(0, low.size() - 2));
-    if (!(mp > 0.0)) throw std::runtime_error("refmod: " + std::string(flag) + " megapixels must be positive");
-    return mp;
-  }
-  const std::size_t x = low.find('x');
-  if (x == std::string::npos) throw std::runtime_error("refmod: " + std::string(flag) + " size must be <float>mp or WxH");
-  const int w = parse::number<int>(flag, spec, std::string_view(low).substr(0, x));
-  const int h = parse::number<int>(flag, spec, std::string_view(low).substr(x + 1));
-  if (w <= 0 || h <= 0) throw std::runtime_error("refmod: " + std::string(flag) + " WxH must be positive");
-  return double(w) * double(h) / (1024.0 * 1024.0);
-}
-
-model::RefModSource parse_refmod_ref_arg(std::string_view spec) {
-  const std::size_t sep = spec.find_last_of("/\\"), base = (sep == std::string_view::npos) ? 0 : sep + 1;
-  const std::size_t colon = spec.find(':', base);
-  const std::string_view path_sv = (colon == std::string_view::npos) ? spec : spec.substr(0, colon);
-  const std::string_view size_sv = (colon == std::string_view::npos) ? std::string_view{} : spec.substr(colon + 1);
-  if (path_sv.empty()) throw std::runtime_error("refmod: --ref path is empty");
-  const fs::path p(path_sv);
-  const std::string ext = parse::ascii_lower(p.extension().string());
-  auto has_ext = [&](std::initializer_list<std::string_view> xs) {
-    return std::find(xs.begin(), xs.end(), ext) != xs.end();
-  };
-  refmod::Kind kind = refmod::Kind::image;
-  if (has_ext({".png", ".jpg", ".jpeg", ".webp", ".bmp"})) kind = refmod::Kind::image;
-  else if (has_ext({".mp4", ".mov", ".mkv", ".webm", ".avi"})) kind = refmod::Kind::video;
-  else if (has_ext({".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"})) kind = refmod::Kind::audio;
-  else throw std::runtime_error("refmod: unsupported --ref extension '" + ext + "'");
-  double mp = 0.0;
-  if (!size_sv.empty()) {
-    if (kind == refmod::Kind::audio) throw std::runtime_error("refmod: audio --ref does not take a size");
-    mp = parse_size_mp("--ref", spec, size_sv);
-  }
-  return {kind, p, mp};
-}
-
 }
 
 namespace models::h3 {
@@ -1612,130 +1511,6 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
          next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
          next_precision.weights != cur_precision.weights ||
          !same_loras(loras_with(next_eff, lora::Apply::fold), loras_with(cur_eff, lora::Apply::fold));
-}
-
-RefModBuildSummary build_refmod(std::span<const std::string_view> option_pairs,
-                                std::span<const RefModSource> sources,
-                                std::string_view out_spec,
-                                const RefModBuildConfig& cfg) {
-  if (sources.empty()) throw std::runtime_error("refmod: at least one --ref input is required");
-  if (sources.size() > refmod::k_max_bundle_members)
-    throw std::runtime_error("refmod: at most 256 --ref inputs are supported per bundle");
-  const auto t0 = Clock::now();
-  Options opts = parse(option_pairs);
-  engine::apply_env_defaults(opts);
-  const fs::path explicit_models = opts.has_explicit_models ? opts.models : fs::path{};
-  resolve_vae_paths(opts, parse::model_search_roots(explicit_models), false);
-
-  const fs::path out_path = refmod::resolve_save_path(out_spec, parse::writable_models_dir(explicit_models));
-  bool need_video = false, need_audio = false;
-  for (const RefModSource& src : sources) {
-    engine::check_file(src.path, "ref");
-    (src.kind == refmod::Kind::audio ? need_audio : need_video) = true;
-  }
-  std::optional<engine::Picture> mask_pic;
-  if (!cfg.mask.empty()) {
-    engine::check_file(cfg.mask, "mask");
-    mask_pic = engine::read_picture(cfg.mask);
-  }
-
-  require_free_vram(opts.device);
-  verify_device_select(cudaSetDevice(opts.device), opts.device, "cudaSetDevice", __FILE__, __LINE__);
-  cudaStream_t stream = nullptr;
-  CUDA_CHECK(cudaStreamCreate(&stream));
-  ScopeGuard destroy_stream{[&] { if (stream) (void)cudaStreamDestroy(stream); }};
-
-  engine::Codecs codecs(make_codec_paths(opts, true));
-  codecs.check_required(need_video, false, false, need_audio);
-
-  Arena arena;
-  std::vector<refmod::Item> items;
-  items.reserve(sources.size());
-  int total_tokens = 0;
-  for (const RefModSource& src : sources) {
-    refmod::Item item = encode_refmod_source(src, opts, cfg, mask_pic ? &*mask_pic : nullptr, codecs, arena, stream);
-    if (sources.size() == 1 && !cfg.name.empty()) item.name = cfg.name;
-    total_tokens += item.token_count();
-    items.push_back(std::move(item));
-  }
-  gpu::sync_download(stream);
-
-  const std::string bundle_name = cfg.name.empty() ? out_path.stem().string() : cfg.name;
-  refmod::save(out_path, items, bundle_name, cfg.dtype);
-  const double elapsed_ms = since_ms(t0);
-  const int fmt = items.size() == 1 ? 4 : 5;
-  log("refmod", std::format("saved {} format=v{} items={} tokens={} dtype={} ms={:.1f}",
-                            out_path.string(), fmt, items.size(), total_tokens, dtype_name(cfg.dtype), elapsed_ms));
-  return {out_path, fmt, int(items.size()), total_tokens, elapsed_ms};
-}
-
-int run_refmod_cli(int argc, char** argv) {
-  std::vector<RefModSource> sources;
-  std::string output;
-  RefModBuildConfig cfg;
-  std::vector<std::string> opt_storage;
-
-  int i = (argc > 0 && std::string_view(argv[0]) == "refmod") ? 1 : 0;
-  auto need = [&](std::string_view flag, const std::optional<std::string>& eq) -> std::string {
-    if (eq) return *eq;
-    if (i >= argc) throw std::runtime_error("refmod: --" + std::string(flag) + " requires a value");
-    return argv[i++];
-  };
-  while (i < argc) {
-    const std::string_view raw = argv[i++];
-    std::string key;
-    std::optional<std::string> eq;
-    if (raw == "-o") key = "output";
-    else if (raw.starts_with("--")) {
-      const std::string_view body = raw.substr(2);
-      const std::size_t pos = body.find('=');
-      key = std::string(body.substr(0, pos));
-      if (pos != std::string_view::npos) eq = std::string(body.substr(pos + 1));
-    } else {
-      throw std::runtime_error("refmod: unexpected argument '" + std::string(raw) + "'");
-    }
-    if (key == "ref") sources.push_back(parse_refmod_ref_arg(need(key, eq)));
-    else if (key == "output") output = need(key, eq);
-    else if (key == "name") cfg.name = need(key, eq);
-    else if (key == "concept" || key == "concept-type") cfg.concept_type = need(key, eq);
-    else if (key == "description") cfg.description = need(key, eq);
-    else if (key == "mask") cfg.mask = need(key, eq);
-    else if (key == "retention") {
-      const std::string val = need(key, eq);
-      if (const auto preset = refmod::parse_retention_preset(val)) cfg.retention = *preset;
-      else if (cfg.retention = parse::number<float>("--retention", val, val);
-               !(cfg.retention >= 0.f && cfg.retention <= 1.f))
-        throw std::runtime_error("refmod: --retention must be in [0, 1]");
-    } else if (key == "max-seconds") {
-      const std::string val = need(key, eq);
-      cfg.max_seconds = parse::number<double>("--max-seconds", val, val);
-      if (!(cfg.max_seconds > 0.0)) throw std::runtime_error("refmod: --max-seconds must be positive");
-    } else if (key == "frames") {
-      const std::string val = need(key, eq);
-      cfg.max_frames = parse::number<int>("--frames", val, val);
-      if (cfg.max_frames < 0) throw std::runtime_error("refmod: --frames must be 0 or more");
-    } else if (key == "dtype") {
-      const std::string low = parse::ascii_lower(need(key, eq));
-      if (low == "f32" || low == "fp32") cfg.dtype = Dtype::f32;
-      else if (low == "f16" || low == "fp16") cfg.dtype = Dtype::f16;
-      else if (low == "bf16") cfg.dtype = Dtype::bf16;
-      else throw std::runtime_error("refmod: --dtype must be one of f32 f16 bf16");
-    } else if (key == "size") {
-      const std::string val = need(key, eq);
-      opt_storage.push_back("megapixels=" + std::to_string(parse_size_mp("--size", val, val)));
-    } else {
-      const std::string val = eq ? *eq : (i < argc && !std::string_view(argv[i]).starts_with("-") ? argv[i++] : "");
-      opt_storage.push_back(val.empty() ? key : (key + "=" + val));
-    }
-  }
-  if (sources.empty()) throw std::runtime_error("refmod: at least one --ref <path> is required");
-  if (output.empty()) throw std::runtime_error("refmod: -o <name|path> is missing");
-
-  std::vector<std::string_view> views(opt_storage.begin(), opt_storage.end());
-  const RefModBuildSummary res = build_refmod(views, sources, output, cfg);
-  std::printf("saved %s (v%d, %d item%s, %d tokens, %.1f ms)\n", res.output_path.string().c_str(),
-              res.format_version, res.item_count, res.item_count == 1 ? "" : "s", res.total_tokens, res.elapsed_ms);
-  return 0;
 }
 
 }

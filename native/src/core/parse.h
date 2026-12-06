@@ -84,6 +84,39 @@ inline bool toggle(std::string_view key, std::string_view value, bool allow_true
   fail(key, value, "on or off");
 }
 
+template <class T = float>
+inline T positive(std::string_view key, std::string_view value, std::string_view text) {
+  const T parsed = number<T>(key, value, text);
+  if (parsed <= T(0)) fail(key, value, "must be positive");
+  return parsed;
+}
+
+inline void set_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
+  if (value.empty()) fail(key, value, "is empty");
+  target = value;
+}
+
+inline void set_opt_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(value);
+  if (low == "off" || low == "none") target.clear();
+  else set_path(target, key, value);
+}
+
+struct OptionPair {
+  std::string key;
+  std::string_view value;
+  bool has_eq = false;
+};
+
+inline OptionPair split_pair(std::string_view raw, bool lower_key = false) {
+  const std::size_t eq = raw.find('=');
+  const std::string_view ksv = raw.substr(0, eq);
+  std::string key = lower_key ? ascii_lower(ksv) : std::string(ksv);
+  std::replace(key.begin(), key.end(), '_', '-');
+  return {std::move(key), eq == std::string_view::npos ? std::string_view{} : raw.substr(eq + 1),
+          eq != std::string_view::npos};
+}
+
 inline std::size_t vram_budget_bytes(std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(value);
   if (low == "auto" || low == "0" || low == "off" || low == "none") return 0;
@@ -254,6 +287,19 @@ inline std::filesystem::path resolve_model(const std::filesystem::path& spec, st
   if (!required) return roots.empty() ? spec : roots.front().dir / folder / spec;
   throw std::runtime_error(std::string(role) + " '" + spec.string() + "' not found" +
                            (tried.empty() ? " (set TELA_MODELS or pass --models)" : " (searched: " + tried + ")"));
+}
+
+inline std::filesystem::path find_first_file(std::span<const ModelRoot> roots, std::string_view folder,
+                                             std::span<const std::string_view> names) {
+  std::error_code ec;
+  for (const std::string_view name : names) {
+    for (const ModelRoot& rt : roots) {
+      if (rt.dir.empty()) continue;
+      const std::filesystem::path cand = rt.dir / folder / name;
+      if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
+    }
+  }
+  return {};
 }
 
 inline std::filesystem::path resolve_models_dir(const std::filesystem::path& explicit_dir = {}) {

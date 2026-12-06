@@ -18,22 +18,15 @@ namespace {
 
 using parse::ascii_lower;
 using parse::fail;
+using parse::named;
 using parse::number;
+using parse::positive;
+using parse::set_opt_path;
+using parse::set_path;
 using parse::split;
+using parse::split_pair;
 using parse::toggle;
 using parse::trim;
-
-template <class T = float>
-T positive(std::string_view key, std::string_view value, std::string_view text) {
-  const T parsed = number<T>(key, value, text);
-  if (parsed <= T(0)) fail(key, value, "must be positive");
-  return parsed;
-}
-
-void set_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
-  if (value.empty()) fail(key, value, "is empty");
-  target = value;
-}
 
 float parse_drop(std::string_view key, std::string_view value, std::string_view text) {
   const float drop = number<float>(key, value, text);
@@ -112,13 +105,15 @@ void apply_h3_quant(Options& options, std::string_view value) {
   const std::string part = ascii_lower(value.substr(0, eq)), type = ascii_lower(value.substr(eq + 1));
 
   if (part == "vae-video-enc") {
-    if (type == "int8" || type == "fp16") options.is_vae_encode_int8 = (type == "int8");
-    else fail("quant", value, "vae-video-enc must be one of int8 fp16");
+    static constexpr std::pair<std::string_view, bool> k_enc[] = {{"int8", true}, {"fp16", false}};
+    options.is_vae_encode_int8 = named("quant", value, k_enc, type);
   } else if (part == "vae-video-dec") {
-    if (type == "int8") options.vae_decode_precision = vae::DecodePrecision::int8;
-    else if (type == "int8:bf16") options.vae_decode_precision = vae::DecodePrecision::int8_bf16;
-    else if (type == "int4") options.vae_decode_precision = vae::DecodePrecision::int4;
-    else fail("quant", value, "vae-video-dec must be one of int8 int8:bf16 int4");
+    static constexpr std::pair<std::string_view, vae::DecodePrecision> k_dec[] = {
+        {"int8", vae::DecodePrecision::int8},
+        {"int8:bf16", vae::DecodePrecision::int8_bf16},
+        {"int4", vae::DecodePrecision::int4},
+    };
+    options.vae_decode_precision = named("quant", value, k_dec, type);
     options.video_vae_decode = k_vae_int8_file;
   } else if (part == "text") {
     apply_text_quant(options, value, type);
@@ -153,11 +148,6 @@ void apply_ref_tokens(Options& options, std::string_view key, std::string_view v
   } else {
     fail(key, value, "wanted full, codec[:drop], or pcrg[:drop[:sigma]]");
   }
-}
-
-void set_opt_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
-  if (value == "off" || value == "none") target.clear();
-  else set_path(target, key, value);
 }
 
 int parse_carry_frames(std::string_view key, std::string_view value, std::string_view part, bool allow_full) {
@@ -254,11 +244,12 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "window-blend") {
     apply_window_blend(options, key, value);
   } else if (key == "audio") {
-    const std::string mode = ascii_lower(value);
-    if (mode == "forced") options.pack.audio_mode = engine::AudioMode::forced;
-    else if (mode == "generate") options.pack.audio_mode = engine::AudioMode::generate;
-    else if (mode == "none") options.pack.audio_mode = engine::AudioMode::none;
-    else fail(key, value, "wanted forced, generate, or none");
+    static constexpr std::pair<std::string_view, engine::AudioMode> k_audio[] = {
+        {"forced", engine::AudioMode::forced},
+        {"generate", engine::AudioMode::generate},
+        {"none", engine::AudioMode::none},
+    };
+    options.pack.audio_mode = named(key, value, k_audio, ascii_lower(value));
     options.has_explicit_audio_mode = true;
   } else if (key == "knots") {
     options.pack.knots = parse_knots(key, value);
@@ -289,11 +280,11 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.pack.is_remake = toggle(key, value);
   } else if (key == "pins") {
     options.pack.pins.clear();
-    std::string low = ascii_lower(engine::trim(value));
+    std::string low = ascii_lower(trim(value));
     if (!low.empty() && low != "none" && low != "off") {
       std::replace(low.begin(), low.end(), ',', ' ');
       for (const std::string_view tok : split(low, ' ')) {
-        const std::string_view t = engine::trim(tok);
+        const std::string_view t = trim(tok);
         if (t.empty()) continue;
         const int p = number<int>(key, value, t);
         if (p < 0) fail(key, value, "pin frame indices must be 0 or more");
@@ -305,9 +296,7 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     if (!(ku >= 0.f && ku <= 1.f)) fail(key, value, "must be in [0, 1]");
     options.pack.keyframe_until = ku;
   } else if (key == "canvas") {
-    const std::string low = ascii_lower(value);
-    if (low == "off" || low == "none") options.canvas.clear();
-    else set_path(options.canvas, key, value);
+    set_opt_path(options.canvas, key, value);
   } else if (key == "mask") {
     options.mask = engine::inpaint::parse_mask_spec(key, value);
   } else if (key == "denoise") {
@@ -315,11 +304,12 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     if (!(d > 0.f && d <= 1.f)) fail(key, value, "must be in (0, 1]");
     options.pack.denoise = d;
   } else if (key == "diff-diffusion") {
-    const std::string low = ascii_lower(value);
-    if (low == "auto") options.pack.diff_diffusion = engine::DiffDiffusion::auto_;
-    else if (low == "on" || low == "1" || low == "true") options.pack.diff_diffusion = engine::DiffDiffusion::on;
-    else if (low == "off" || low == "0" || low == "false") options.pack.diff_diffusion = engine::DiffDiffusion::off;
-    else fail(key, value, "wanted auto, on, or off");
+    static constexpr std::pair<std::string_view, engine::DiffDiffusion> k_diff[] = {
+        {"auto", engine::DiffDiffusion::auto_}, {"on", engine::DiffDiffusion::on}, {"1", engine::DiffDiffusion::on},
+        {"true", engine::DiffDiffusion::on}, {"off", engine::DiffDiffusion::off}, {"0", engine::DiffDiffusion::off},
+        {"false", engine::DiffDiffusion::off},
+    };
+    options.pack.diff_diffusion = named(key, value, k_diff, ascii_lower(value));
   } else if (key == "facefix") {
     options.pack.is_facefix = toggle(key, value);
   } else if (plan::set(options.attention, key, value, block_count)) {
@@ -331,20 +321,14 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
 }
 
 void apply_h3_extra(Options& opts, std::string_view raw, ParseState& state) {
-  const std::size_t eq = raw.find('=');
-  std::string norm(raw.substr(0, eq));
-  std::replace(norm.begin(), norm.end(), '_', '-');
-  const std::string_view value = eq == std::string_view::npos ? "" : raw.substr(eq + 1);
+  const auto [norm, value, _] = split_pair(raw);
   if (norm == "lora") { apply_ref_lora(opts, norm, value); return; }
   if (norm == "quant") { apply_h3_quant(opts, value); return; }
   if (!apply_h3_only_option(opts, norm, value, state)) throw std::runtime_error("unknown option '" + norm + "'");
 }
 
 void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
-  const std::size_t equals = pair.find('=');
-  std::string norm(pair.substr(0, equals));
-  std::replace(norm.begin(), norm.end(), '_', '-');
-  const std::string_view value = equals == std::string_view::npos ? "" : pair.substr(equals + 1);
+  const auto [norm, value, _] = split_pair(pair);
 
   if (norm == "reset") {
     if (value.empty() || value == "on" || value == "1" || value == "true") options = Options{}, state = {};
@@ -427,35 +411,13 @@ std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> 
   return {};
 }
 
-std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4) {
-  if (models_dir.empty()) return {};
-  const parse::ModelRoot root{models_dir, "explicit"};
-  return find_default_checkpoint(std::span<const parse::ModelRoot>(&root, 1), prefer_nvfp4);
-}
-
 std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) {
-  namespace fs = std::filesystem;
-  static constexpr std::string_view k_blackwell_order[5] = {
+  static constexpr std::string_view k_order[5] = {
       k_text_nvfp4_awq_file, k_text_nvfp4_file, k_text_w4a8_file, k_text_int8_file, k_text_bf16_file};
-  static constexpr std::string_view k_universal_order[3] = {k_text_w4a8_file, k_text_int8_file, k_text_bf16_file};
-  const std::span<const std::string_view> order =
-      prefer_nvfp4 ? std::span<const std::string_view>(k_blackwell_order)
-                   : std::span<const std::string_view>(k_universal_order);
-  std::error_code ec;
-  for (const std::string_view name : order) {
-    for (const parse::ModelRoot& rt : roots) {
-      if (rt.dir.empty()) continue;
-      const fs::path cand = rt.dir / "text_encoders" / name;
-      if (fs::is_regular_file(cand, ec) && !ec) return cand;
-    }
-  }
-  return k_text_int8_file;
-}
-
-std::filesystem::path find_default_text_encoder(const std::filesystem::path& models_dir, bool prefer_nvfp4) {
-  if (models_dir.empty()) return k_text_int8_file;
-  const parse::ModelRoot root{models_dir, "explicit"};
-  return find_default_text_encoder(std::span<const parse::ModelRoot>(&root, 1), prefer_nvfp4);
+  const auto order = prefer_nvfp4 ? std::span<const std::string_view>(k_order)
+                                  : std::span<const std::string_view>(k_order).subspan(2);
+  const auto hit = parse::find_first_file(roots, "text_encoders", order);
+  return hit.empty() ? std::filesystem::path(k_text_int8_file) : hit;
 }
 
 text_encoder::WeightPrecision resolve_text_precision(const Options& options, bool has_fp4) {
@@ -483,22 +445,39 @@ text_encoder::WeightPrecision resolve_text_precision(const Options& options, boo
 }
 
 std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots) {
-  namespace fs = std::filesystem;
-  std::error_code ec;
-  for (const std::string_view name : {k_ostris_image_vae_file, k_minimax_image_vae_file}) {
-    for (const parse::ModelRoot& rt : roots) {
-      if (rt.dir.empty()) continue;
-      const fs::path cand = rt.dir / "vae" / name;
-      if (fs::is_regular_file(cand, ec)) return cand;
-    }
-  }
-  return {};
+  static constexpr std::string_view k_order[2] = {k_ostris_image_vae_file, k_minimax_image_vae_file};
+  return parse::find_first_file(roots, "vae", k_order);
 }
 
-std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir) {
-  if (models_dir.empty()) return {};
-  const parse::ModelRoot root{models_dir, "explicit"};
-  return find_default_image_vae(std::span<const parse::ModelRoot>(&root, 1));
+void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae) {
+  namespace fs = std::filesystem;
+  opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false);
+  opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false);
+  if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::exists(opts.video_vae_decode))
+    opts.video_vae = opts.video_vae_decode;
+  if (include_image_vae) {
+    if (opts.image_vae == "auto") opts.image_vae = find_default_image_vae(roots);
+    else if (!opts.image_vae.empty()) opts.image_vae = parse::resolve_model(opts.image_vae, "vae", roots, "image_vae");
+  }
+  opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false);
+}
+
+engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
+  return {
+      .text_encoder = refmod_only ? std::filesystem::path{} : o.text_encoder,
+      .video_vae = o.video_vae,
+      .video_vae_decode = o.video_vae_decode,
+      .image_vae = refmod_only ? std::filesystem::path{} : o.image_vae,
+      .audio_vae = o.audio_vae,
+      .tokenizer = refmod_only ? std::filesystem::path{} : o.tokenizer,
+      .models = o.models,
+      .has_explicit_models = o.has_explicit_models,
+      .is_vae_encode_int8 = o.is_vae_encode_int8,
+      .vae_decode_precision = o.vae_decode_precision,
+      .text_precision = o.text_precision,
+      .vram_budget = o.vram_budget_bytes,
+      .is_preload_codecs = o.is_preload_codecs,
+  };
 }
 
 Options parse(const engine::Options& common) {

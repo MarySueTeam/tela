@@ -195,8 +195,6 @@ int latent_frames(int frames);
 
 int round_up_frames(int frames);
 
-inline std::string_view trim(std::string_view text) noexcept { return parse::trim(text); }
-
 inline inpaint::MaskGrid h3_mask_grid(int frames, std::vector<int>& starts) {
   starts = (frames == 1) ? std::vector<int>{0} : frame_groups(frames);
   return {model::latent_channels, 16, 32, 1, starts};

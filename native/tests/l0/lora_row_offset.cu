@@ -62,6 +62,35 @@ void write_lora_file(const fs::path& path,
   write_safetensors(path, views);
 }
 
+void verify_branch_out(const std::vector<__nv_bfloat16>& got_h, const std::vector<__nv_bfloat16>& y0_h,
+                       const std::vector<__nv_bfloat16>& x_h, const std::vector<__nv_bfloat16>& a_h,
+                       const std::vector<__nv_bfloat16>& b_h, int m, int cols, int out_cols, int row_off,
+                       int slice_rows, int rank, float scale, const float* gate_tbl, const char* tag) {
+  for (int r = 0; r < m; ++r) {
+    for (int c = 0; c < out_cols; ++c) {
+      const std::size_t idx = std::size_t(r) * out_cols + c;
+      if (c < row_off || c >= row_off + slice_rows) {
+        check::require(std::memcmp(&got_h[idx], &y0_h[idx], sizeof(__nv_bfloat16)) == 0,
+                       std::string(tag) + " untouched columns must be bit-identical (rank=" + std::to_string(rank) + ")");
+      } else {
+        double delta = 0.0;
+        for (int k = 0; k < rank; ++k) {
+          double dot = 0.0;
+          for (int j = 0; j < cols; ++j)
+            dot += double(__bfloat162float(x_h[std::size_t(r) * cols + j])) *
+                   double(__bfloat162float(a_h[std::size_t(k) * cols + j]));
+          delta += double(__bfloat162float(b_h[std::size_t(c - row_off) * rank + k])) * double(round_bf16_host(float(dot)));
+        }
+        const double mult = gate_tbl ? double(gate_tbl[c]) : 1.0;
+        const double want = double(__bfloat162float(y0_h[idx])) + mult * double(scale) * delta;
+        const double got = double(__bfloat162float(got_h[idx]));
+        check::require(std::abs(got - want) <= 0.03 * (1.0 + std::abs(want)),
+                       std::string(tag) + " sliced output matches FP64 reference (rank=" + std::to_string(rank) + ")");
+      }
+    }
+  }
+}
+
 void test_branch_rank(int rank, cudaStream_t stream) {
   constexpr int m = 16, cols = 64, out_cols = 96, slice_rows = 32, row_off = 32;
   const float scale = 0.75f;
@@ -73,89 +102,42 @@ void test_branch_rank(int rank, cudaStream_t stream) {
   Arena dev;
   dev.resize(16ull << 20);
   Bump bump = Bump::over(dev.at(0), dev.capacity());
-  auto* d_x = bump.alloc<__nv_bfloat16>(x_h.size());
-  auto* d_y = bump.alloc<__nv_bfloat16>(y0_h.size());
-  auto* d_a = bump.alloc<__nv_bfloat16>(a_h.size());
-  auto* d_b = bump.alloc<__nv_bfloat16>(b_h.size());
-  CUDA_CHECK(cudaMemcpyAsync(d_x, x_h.data(), x_h.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(d_y, y0_h.data(), y0_h.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(d_a, a_h.data(), a_h.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(d_b, b_h.data(), b_h.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+  auto upload = [&](const auto& vec) {
+    using T = typename std::decay_t<decltype(vec)>::value_type;
+    auto* d = bump.alloc<T>(vec.size());
+    CUDA_CHECK(cudaMemcpyAsync(d, vec.data(), vec.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
+    return d;
+  };
+  auto* d_x = upload(x_h);
+  auto* d_y = upload(y0_h);
+  auto* d_a = upload(a_h);
+  auto* d_b = upload(b_h);
 
-  const lora::Factors f{d_a, d_b, rank, slice_rows, scale, row_off};
-  const std::vector<lora::Factors> fs = {f};
-  const std::size_t ws_bytes = lora::branch_scratch_bytes(fs, m, cols, linear::Input::plain, false, out_cols);
-  void* d_ws = bump.alloc(ws_bytes);
+  const std::vector<lora::Factors> fs = {{d_a, d_b, rank, slice_rows, scale, row_off}};
+  void* d_ws = bump.alloc(lora::branch_scratch_bytes(fs, m, cols, linear::Input::plain, false, out_cols));
   lora::branch(fs, linear::Input::plain, d_x, m, cols, d_y, d_ws, stream, out_cols);
 
   std::vector<__nv_bfloat16> y_got(y0_h.size());
   CUDA_CHECK(cudaMemcpyAsync(y_got.data(), d_y, y_got.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
   gpu::sync_download(stream);
-
-  for (int r = 0; r < m; ++r) {
-    for (int c = 0; c < out_cols; ++c) {
-      const std::size_t idx = std::size_t(r) * out_cols + c;
-      if (c < row_off || c >= row_off + slice_rows) {
-        check::require(std::memcmp(&y_got[idx], &y0_h[idx], sizeof(__nv_bfloat16)) == 0,
-                       "branch untouched columns must be bit-identical (rank=" + std::to_string(rank) + ")");
-      } else {
-        double delta = 0.0;
-        for (int k = 0; k < rank; ++k) {
-          double dot = 0.0;
-          for (int j = 0; j < cols; ++j)
-            dot += double(__bfloat162float(x_h[std::size_t(r) * cols + j])) *
-                   double(__bfloat162float(a_h[std::size_t(k) * cols + j]));
-          delta += double(__bfloat162float(b_h[std::size_t(c - row_off) * rank + k])) * double(round_bf16_host(float(dot)));
-        }
-        const double want = double(__bfloat162float(y0_h[idx])) + double(scale) * delta;
-        const double got = double(__bfloat162float(y_got[idx]));
-        check::require(std::abs(got - want) <= 0.03 * (1.0 + std::abs(want)),
-                       "branch sliced output matches FP64 reference (rank=" + std::to_string(rank) + ")");
-      }
-    }
-  }
+  verify_branch_out(y_got, y0_h, x_h, a_h, b_h, m, cols, out_cols, row_off, slice_rows, rank, scale, nullptr, "branch");
 
   std::vector<float> gate_tbl(out_cols);
   for (int c = 0; c < out_cols; ++c) gate_tbl[c] = 0.25f + 0.01f * float(c);
-  const norm::Range range{0, m, 0};
-  auto* d_h = bump.alloc<__nv_bfloat16>(y0_h.size());
-  auto* d_gate = bump.alloc<float>(out_cols);
-  auto* d_range = bump.alloc<norm::Range>(1);
-  CUDA_CHECK(cudaMemcpyAsync(d_h, y0_h.data(), y0_h.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(d_gate, gate_tbl.data(), gate_tbl.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(d_range, &range, sizeof(range), cudaMemcpyHostToDevice, stream));
+  const std::vector<norm::Range> ranges = {{0, m, 0}};
+  auto* d_h = upload(y0_h);
+  auto* d_gate = upload(gate_tbl);
+  auto* d_range = upload(ranges);
 
   const linear::Gate g{.h = d_h, .table = d_gate, .stride = out_cols, .ranges = d_range, .count = 1, .begin = 0};
-  const std::size_t g_ws_bytes = lora::branch_scratch_bytes(fs, m, cols, linear::Input::plain, true, out_cols);
-  void* d_g_ws = bump.alloc(g_ws_bytes);
+  void* d_g_ws = bump.alloc(lora::branch_scratch_bytes(fs, m, cols, linear::Input::plain, true, out_cols));
   lora::branch_gate(fs, linear::Input::plain, d_x, m, cols, g, d_g_ws, stream, out_cols);
 
   std::vector<__nv_bfloat16> h_got(y0_h.size());
   CUDA_CHECK(cudaMemcpyAsync(h_got.data(), d_h, h_got.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
   gpu::sync_download(stream);
-
-  for (int r = 0; r < m; ++r) {
-    for (int c = 0; c < out_cols; ++c) {
-      const std::size_t idx = std::size_t(r) * out_cols + c;
-      if (c < row_off || c >= row_off + slice_rows) {
-        check::require(std::memcmp(&h_got[idx], &y0_h[idx], sizeof(__nv_bfloat16)) == 0,
-                       "branch_gate untouched columns must be bit-identical (rank=" + std::to_string(rank) + ")");
-      } else {
-        double delta = 0.0;
-        for (int k = 0; k < rank; ++k) {
-          double dot = 0.0;
-          for (int j = 0; j < cols; ++j)
-            dot += double(__bfloat162float(x_h[std::size_t(r) * cols + j])) *
-                   double(__bfloat162float(a_h[std::size_t(k) * cols + j]));
-          delta += double(__bfloat162float(b_h[std::size_t(c - row_off) * rank + k])) * double(round_bf16_host(float(dot)));
-        }
-        const double want = double(__bfloat162float(y0_h[idx])) + double(gate_tbl[c]) * double(scale) * delta;
-        const double got = double(__bfloat162float(h_got[idx]));
-        check::require(std::abs(got - want) <= 0.03 * (1.0 + std::abs(want)),
-                       "branch_gate sliced output matches FP64 reference (rank=" + std::to_string(rank) + ")");
-      }
-    }
-  }
+  verify_branch_out(h_got, y0_h, x_h, a_h, b_h, m, cols, out_cols, row_off, slice_rows, rank, scale, gate_tbl.data(),
+                    "branch_gate");
 }
 
 }

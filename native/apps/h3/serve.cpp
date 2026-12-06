@@ -235,11 +235,8 @@ struct ProgressGuard {
 std::string find_option_value(std::span<const std::string> opts, std::string_view key) {
   std::string out;
   for (const std::string& o : opts) {
-    const std::size_t eq = o.find('=');
-    if (eq == std::string::npos) continue;
-    std::string k = ascii_lower(std::string_view(o).substr(0, eq));
-    std::replace(k.begin(), k.end(), '_', '-');
-    if (k == key) out = o.substr(eq + 1);
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    if (has_eq && k == key) out = std::string(v);
   }
   return out;
 }

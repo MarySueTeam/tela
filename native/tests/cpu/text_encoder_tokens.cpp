@@ -350,6 +350,54 @@ void check_crush_case(const Tokenizer& tok, const Config& cfg, const std::string
               name.c_str(), ref_seq_len, p_rows, t_rows, got_vision.size(), max_ulp, max_abs_19);
 }
 
+struct RefTokenBuilder {
+  const Tokenizer& tok;
+  const Config& cfg;
+  std::int32_t vis_start, vis_end;
+  struct SpanRef { int start, count, gh, gw; };
+  std::vector<std::int32_t> ids, vision;
+  std::vector<std::uint8_t> tags;
+  std::vector<SpanRef> spans;
+
+  void push_text(std::string_view s) {
+    const auto enc = tok.encode(s);
+    ids.insert(ids.end(), enc.begin(), enc.end());
+    tags.insert(tags.end(), enc.size(), 1);
+  }
+
+  void push_vis(int h, int w) {
+    const int gh = h / cfg.patch_size, gw = w / cfg.patch_size;
+    const int cnt = (gh / cfg.spatial_merge) * (gw / cfg.spatial_merge);
+    ids.push_back(vis_start), tags.push_back(0);
+    const int start = int(ids.size());
+    ids.resize(std::size_t(start) + cnt, 0), tags.resize(std::size_t(start) + cnt, 0);
+    for (int k = 0; k < cnt; ++k) vision.push_back(start + k);
+    spans.push_back({start, cnt, gh, gw});
+    ids.push_back(vis_end), tags.push_back(0);
+  }
+
+  std::array<std::vector<float>, 3> build_positions() const {
+    const int total = int(ids.size());
+    std::array<std::vector<float>, 3> pos;
+    for (auto& axis : pos) axis.assign(total, 0.f);
+    for (int r = 0; r < spans[0].start; ++r) pos[0][r] = pos[1][r] = pos[2][r] = float(r);
+    int offset = 0;
+    for (const SpanRef& sp : spans) {
+      const int end = sp.start + sp.count, len_max = std::max({1, sp.gh, sp.gw}) / 2, start_next = len_max + sp.start;
+      for (int r = end; r < total; ++r) pos[0][r] = pos[1][r] = pos[2][r] = float(start_next + (r - end) + offset);
+      const int mh = sp.gh / cfg.spatial_merge, mw = sp.gw / cfg.spatial_merge;
+      for (int r = 0; r < mh; ++r)
+        for (int c = 0; c < mw; ++c) {
+          const int idx = sp.start + r * mw + c;
+          pos[0][idx] = float(sp.start + offset), pos[1][idx] = float(sp.start + r + offset),
+          pos[2][idx] = float(sp.start + c + offset);
+        }
+      offset += len_max - sp.count;
+    }
+    return pos;
+  }
+};
+
 }
 
 int main() {
@@ -399,9 +447,7 @@ int main() {
     }
 
     {
-      const Picture p1{nullptr, 128, 96};
-      const Picture p2{nullptr, 64, 160};
-      const Picture p3{nullptr, 96, 96};
+      const Picture p1{nullptr, 128, 96}, p2{nullptr, 64, 160}, p3{nullptr, 96, 96};
       const Picture one_arr[] = {p1};
       const Tokens t_single_ref = pf::format_sheets(tok, p1, cfg);
       const Tokens t_single_span = pf::format_sheets(tok, std::span(one_arr), cfg);
@@ -416,89 +462,36 @@ int main() {
                 .videos = {{.frames = {Picture{nullptr, 64, 64}, Picture{nullptr, 64, 64}}, .has_soundtrack = true}}};
       const Tokens tail = pf::format_clip(tok, clip, cfg, int(pre.ids.size()), pre.next);
 
-      std::vector<std::int32_t> want_ids;
-      std::vector<std::uint8_t> want_tags;
-      std::vector<std::int32_t> want_vision;
-      struct SpanRef {
-        int start, count, gh, gw;
-      };
-      std::vector<SpanRef> all_spans;
-      const auto push_text = [&](const std::string& s) {
-        const auto ids = tok.encode(s);
-        want_ids.insert(want_ids.end(), ids.begin(), ids.end());
-        want_tags.insert(want_tags.end(), ids.size(), 1);
-      };
-      const auto push_vis = [&](int h, int w) {
-        const int gh = h / cfg.patch_size, gw = w / cfg.patch_size;
-        const int cnt = (gh / cfg.spatial_merge) * (gw / cfg.spatial_merge);
-        want_ids.push_back(vis_start);
-        want_tags.push_back(0);
-        const int start = int(want_ids.size());
-        want_ids.resize(std::size_t(start) + cnt, 0);
-        want_tags.resize(std::size_t(start) + cnt, 0);
-        for (int k = 0; k < cnt; ++k) want_vision.push_back(start + k);
-        all_spans.push_back({start, cnt, gh, gw});
-        want_ids.push_back(vis_end);
-        want_tags.push_back(0);
-      };
-      push_text("<Picture 1>: ");
-      push_vis(p1.h, p1.w);
-      push_text("<Picture 2>: ");
-      push_vis(p2.h, p2.w);
-      push_text("<Picture 3>: ");
-      push_vis(p3.h, p3.w);
-      const int want_pre_rows = int(want_ids.size());
-      check::require(int(pre.ids.size()) == want_pre_rows, "3-picture prefix row count mismatch");
-      check::require(pre.ids == want_ids, "3-picture prefix token ids mismatch");
-      check::require(pre.tags == want_tags, "3-picture prefix tags mismatch");
-      check::require(pre.vision == want_vision, "3-picture prefix vision indices mismatch");
+      RefTokenBuilder ref{tok, cfg, vis_start, vis_end};
+      ref.push_text("<Picture 1>: "), ref.push_vis(p1.h, p1.w);
+      ref.push_text("<Picture 2>: "), ref.push_vis(p2.h, p2.w);
+      ref.push_text("<Picture 3>: "), ref.push_vis(p3.h, p3.w);
+      const int want_pre_rows = int(ref.ids.size());
+      check::require(int(pre.ids.size()) == want_pre_rows && pre.ids == ref.ids && pre.tags == ref.tags &&
+                         pre.vision == ref.vision,
+                     "3-picture prefix token/tag/vision mismatch");
       check::require(pre.grids.size() == 3 && pre.grids[0].h == 8 && pre.grids[0].w == 6 && pre.grids[1].h == 4 &&
                          pre.grids[1].w == 10 && pre.grids[2].h == 6 && pre.grids[2].w == 6,
                      "3-picture prefix grids mismatch");
 
-      push_text("<Audio 1>: ");
-      push_text("<Video 1>: ");
-      push_text("<0.2 seconds>");
-      push_vis(64, 64);
-      push_text(clip.prompt);
-      const int total_rows = int(want_ids.size());
+      ref.push_text("<Audio 1>: "), ref.push_text("<Video 1>: "), ref.push_text("<0.2 seconds>"), ref.push_vis(64, 64);
+      ref.push_text(clip.prompt);
       std::vector<std::int32_t> got_ids = pre.ids;
       got_ids.insert(got_ids.end(), tail.ids.begin(), tail.ids.end());
-      check::require(got_ids == want_ids, "3-picture + clip ids mismatch");
+      check::require(got_ids == ref.ids, "3-picture + clip ids mismatch");
 
-      std::array<std::vector<float>, 3> ref_pos;
-      for (auto& axis : ref_pos) axis.assign(total_rows, 0.f);
-      for (int r = 0; r < all_spans[0].start; ++r) ref_pos[0][r] = ref_pos[1][r] = ref_pos[2][r] = float(r);
-      int offset = 0;
-      for (const SpanRef& sp : all_spans) {
-        const int end = sp.start + sp.count;
-        const int len_max = std::max({1, sp.gh, sp.gw}) / 2;
-        const int start_next = len_max + sp.start;
-        for (int r = end; r < total_rows; ++r)
-          ref_pos[0][r] = ref_pos[1][r] = ref_pos[2][r] = float(start_next + (r - end) + offset);
-        const int mh = sp.gh / cfg.spatial_merge, mw = sp.gw / cfg.spatial_merge;
-        for (int r = 0; r < mh; ++r) {
-          for (int c = 0; c < mw; ++c) {
-            const int idx = sp.start + r * mw + c;
-            ref_pos[0][idx] = float(sp.start + offset);
-            ref_pos[1][idx] = float(sp.start + r + offset);
-            ref_pos[2][idx] = float(sp.start + c + offset);
-          }
-        }
-        offset += len_max - sp.count;
-      }
+      const auto ref_pos = ref.build_positions();
       const int t_rows = int(tail.ids.size());
       for (int axis = 0; axis < 3; ++axis) {
         for (int r = 0; r < want_pre_rows; ++r)
           check::require(pre.positions[std::size_t(axis) * want_pre_rows + r] == ref_pos[axis][r],
-                         "3-picture prefix MRoPE mismatch at axis=" + std::to_string(axis) +
-                             " row=" + std::to_string(r));
+                         "3-picture prefix MRoPE mismatch");
         for (int r = 0; r < t_rows; ++r)
           check::require(tail.positions[std::size_t(axis) * t_rows + r] == ref_pos[axis][want_pre_rows + r],
-                         "3-picture clip MRoPE mismatch at axis=" + std::to_string(axis) + " row=" + std::to_string(r));
+                         "3-picture clip MRoPE mismatch");
       }
-      std::printf("multi-picture tokens: 3 sheets (%d prefix + %d clip = %d rows), exact ids/tags/MRoPE ok\n",
-                  want_pre_rows, t_rows, total_rows);
+      std::printf("multi-picture tokens: 3 sheets (%d prefix + %d clip = %zu rows), exact ids/tags/MRoPE ok\n",
+                  want_pre_rows, t_rows, ref.ids.size());
     }
 
     {
@@ -508,105 +501,42 @@ int main() {
           .prompt = "Combine <Picture 1>, <Video 1>, <Video 2>, and <Video 3>.",
           .videos =
               {
-                  {.frames = {Picture{nullptr, 96, 64}, Picture{nullptr, 96, 64}, Picture{nullptr, 96, 64},
-                              Picture{nullptr, 96, 64}, Picture{nullptr, 96, 64}},
-                   .has_soundtrack = true},
-                  {.frames = {Picture{nullptr, 64, 128}, Picture{nullptr, 64, 128}, Picture{nullptr, 64, 128}},
-                   .has_soundtrack = false},
-                  {.frames = {Picture{nullptr, 64, 64}, Picture{nullptr, 64, 64}}, .has_soundtrack = true},
+                  {.frames = std::vector<Picture>(5, Picture{nullptr, 96, 64}), .has_soundtrack = true},
+                  {.frames = std::vector<Picture>(3, Picture{nullptr, 64, 128}), .has_soundtrack = false},
+                  {.frames = std::vector<Picture>(2, Picture{nullptr, 64, 64}), .has_soundtrack = true},
               },
           .standalone_audio_count = 1,
       };
       const Tokens tail = pf::format_clip(tok, mv, cfg, int(pre.ids.size()), pre.next);
 
-      std::vector<std::int32_t> want_ids;
-      std::vector<std::uint8_t> want_tags;
-      struct SpanRef {
-        int start, count, gh, gw;
-      };
-      std::vector<SpanRef> spans;
-      const auto push_text = [&](std::string_view s) {
-        const auto ids = tok.encode(s);
-        want_ids.insert(want_ids.end(), ids.begin(), ids.end());
-        want_tags.insert(want_tags.end(), ids.size(), 1);
-      };
-      const auto push_vis = [&](int h, int w) {
-        const int gh = h / cfg.patch_size, gw = w / cfg.patch_size;
-        const int cnt = (gh / cfg.spatial_merge) * (gw / cfg.spatial_merge);
-        want_ids.push_back(vis_start);
-        want_tags.push_back(0);
-        const int start = int(want_ids.size());
-        want_ids.resize(std::size_t(start) + cnt, 0);
-        want_tags.resize(std::size_t(start) + cnt, 0);
-        spans.push_back({start, cnt, gh, gw});
-        want_ids.push_back(vis_end);
-        want_tags.push_back(0);
-      };
-      push_text("<Picture 1>: ");
-      push_vis(128, 96);
-      push_text("<Audio 1>: ");
-      push_text("<Video 1>: ");
-      push_text("<0.2 seconds>");
-      push_vis(96, 64);
-      push_text("<1.2 seconds>");
-      push_vis(96, 64);
-      push_text("<2.0 seconds>");
-      push_vis(96, 64);
-      push_text("<Video 2>: ");
-      push_text("<0.2 seconds>");
-      push_vis(64, 128);
-      push_text("<1.0 seconds>");
-      push_vis(64, 128);
-      push_text("<Audio 2>: ");
-      push_text("<Video 3>: ");
-      push_text("<0.2 seconds>");
-      push_vis(64, 64);
-      push_text("<Audio 3>: ");
-      push_text(mv.prompt);
+      RefTokenBuilder ref{tok, cfg, vis_start, vis_end};
+      ref.push_text("<Picture 1>: "), ref.push_vis(128, 96);
+      ref.push_text("<Audio 1>: "), ref.push_text("<Video 1>: ");
+      for (const char* t : {"<0.2 seconds>", "<1.2 seconds>", "<2.0 seconds>"}) ref.push_text(t), ref.push_vis(96, 64);
+      ref.push_text("<Video 2>: ");
+      for (const char* t : {"<0.2 seconds>", "<1.0 seconds>"}) ref.push_text(t), ref.push_vis(64, 128);
+      ref.push_text("<Audio 2>: "), ref.push_text("<Video 3>: "), ref.push_text("<0.2 seconds>"), ref.push_vis(64, 64);
+      ref.push_text("<Audio 3>: "), ref.push_text(mv.prompt);
 
       std::vector<std::int32_t> got_ids = pre.ids;
       got_ids.insert(got_ids.end(), tail.ids.begin(), tail.ids.end());
       std::vector<std::uint8_t> got_tags = pre.tags;
       got_tags.insert(got_tags.end(), tail.tags.begin(), tail.tags.end());
-      check::require(got_ids == want_ids, "3-video mixed-res + odd-frame + standalone audio token ids mismatch");
-      check::require(got_tags == want_tags, "3-video tags mismatch");
+      check::require(got_ids == ref.ids && got_tags == ref.tags, "3-video mixed-res ids/tags mismatch");
       check::require(tail.grids.size() == 6 && tail.grids[0].h == 6 && tail.grids[0].w == 4 && tail.grids[2].h == 6 &&
                          tail.grids[2].w == 4 && tail.grids[3].h == 4 && tail.grids[3].w == 8 && tail.grids[4].h == 4 &&
                          tail.grids[4].w == 8 && tail.grids[5].h == 4 && tail.grids[5].w == 4,
                      "3-video mixed-res independent odd-frame grids mismatch");
 
-      const int total_rows = int(want_ids.size());
-      const int pre_rows = int(pre.ids.size());
-      const int t_rows = int(tail.ids.size());
-      std::array<std::vector<float>, 3> ref_pos;
-      for (auto& axis : ref_pos) axis.assign(total_rows, 0.f);
-      for (int r = 0; r < spans[0].start; ++r) ref_pos[0][r] = ref_pos[1][r] = ref_pos[2][r] = float(r);
-      int offset = 0;
-      for (const SpanRef& sp : spans) {
-        const int end = sp.start + sp.count;
-        const int len_max = std::max({1, sp.gh, sp.gw}) / 2;
-        const int start_next = len_max + sp.start;
-        for (int r = end; r < total_rows; ++r)
-          ref_pos[0][r] = ref_pos[1][r] = ref_pos[2][r] = float(start_next + (r - end) + offset);
-        const int mh = sp.gh / cfg.spatial_merge, mw = sp.gw / cfg.spatial_merge;
-        for (int r = 0; r < mh; ++r) {
-          for (int c = 0; c < mw; ++c) {
-            const int idx = sp.start + r * mw + c;
-            ref_pos[0][idx] = float(sp.start + offset);
-            ref_pos[1][idx] = float(sp.start + r + offset);
-            ref_pos[2][idx] = float(sp.start + c + offset);
-          }
-        }
-        offset += len_max - sp.count;
-      }
-      for (int axis = 0; axis < 3; ++axis) {
+      const auto ref_pos = ref.build_positions();
+      const int pre_rows = int(pre.ids.size()), t_rows = int(tail.ids.size());
+      for (int axis = 0; axis < 3; ++axis)
         for (int r = 0; r < t_rows; ++r)
           check::require(tail.positions[std::size_t(axis) * t_rows + r] == ref_pos[axis][pre_rows + r],
-                         "3-video MRoPE mismatch at axis=" + std::to_string(axis) + " row=" + std::to_string(r));
-      }
+                         "3-video MRoPE mismatch");
       std::printf(
-          "multi-video tokens: 3 mixed-res odd-frame videos + standalone audio (%d rows), exact ids/grids/MRoPE ok\n",
-          total_rows);
+          "multi-video tokens: 3 mixed-res odd-frame videos + standalone audio (%zu rows), exact ids/grids/MRoPE ok\n",
+          ref.ids.size());
     }
 
     const auto prompt_path = check::repo("eval/clips/crush-prompt.txt");

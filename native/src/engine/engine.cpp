@@ -1,6 +1,7 @@
 #include "engine/engine_internal.h"
 
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/duty.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -85,13 +86,17 @@ fs::path resolve_checkpoint(const Options& opts, const Family* prefer_family) {
   throw std::runtime_error("the checkpoint is not set (--checkpoint, or a preset that names it)");
 }
 
+void select_device(int device) {
+  verify_device_select(cudaSetDevice(device), device, "cudaSetDevice", __FILE__, __LINE__);
+}
+
 void recreate_stream_on_device(h3_engine& e, int to_device) {
   if (e.stream) {
     (void)cudaSetDevice(e.options.device);
     (void)cudaStreamDestroy(e.stream);
     e.stream = nullptr;
   }
-  verify_device_select(cudaSetDevice(to_device), to_device, "cudaSetDevice", __FILE__, __LINE__);
+  select_device(to_device);
   e.gpu_name = short_gpu_name(to_device);
   CUDA_CHECK(cudaStreamCreate(&e.stream));
 }
@@ -222,14 +227,14 @@ void set(h3_engine& e, const char* const* options, int count) {
 
   const bool device_changed = !e.stream || (next.device != e.options.device);
   if (device_changed) require_free_vram(next.device);
-  verify_device_select(cudaSetDevice(next.device), next.device, "cudaSetDevice", __FILE__, __LINE__);
+  select_device(next.device);
   const gpu::Profile profile = pick_profile(gpu::read(next.device), next);
 
   const bool same_family =
       e.family != nullptr && (target == e.family || std::string_view(target->name) == std::string_view(e.family->name));
   if (same_family && e.pipeline) {
     if (device_changed) {
-      verify_device_select(cudaSetDevice(e.options.device), e.options.device, "cudaSetDevice", __FILE__, __LINE__);
+      select_device(e.options.device);
       teardown_pipeline(e.pipeline.get(), e.stream);
       recreate_stream_on_device(e, next.device);
       e.options.device = next.device;
@@ -245,7 +250,7 @@ void set(h3_engine& e, const char* const* options, int count) {
   }
 
   if (e.pipeline) {
-    verify_device_select(cudaSetDevice(e.options.device), e.options.device, "cudaSetDevice", __FILE__, __LINE__);
+    select_device(e.options.device);
     teardown_pipeline(e.pipeline.get(), e.stream);
     e.pipeline.reset();
     e.family = nullptr;
@@ -259,7 +264,7 @@ void set(h3_engine& e, const char* const* options, int count) {
     recreate_stream_on_device(e, next.device);
     e.options.device = next.device;
   } else {
-    verify_device_select(cudaSetDevice(next.device), next.device, "cudaSetDevice", __FILE__, __LINE__);
+    select_device(next.device);
   }
 
   auto next_pipe = target->create();
@@ -314,15 +319,8 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   check_file(opts.checkpoint, "checkpoint");
 
   require_free_vram(opts.device);
-  verify_device_select(cudaSetDevice(opts.device), opts.device, "cudaSetDevice", __FILE__, __LINE__);
-  cudaStream_t stream = nullptr;
-  CUDA_CHECK(cudaStreamCreate(&stream));
-  struct StreamGuard {
-    cudaStream_t s = nullptr;
-    ~StreamGuard() {
-      if (s) (void)cudaStreamDestroy(s);
-    }
-  } guard{stream};
+  select_device(opts.device);
+  gpu::Stream stream = gpu::Stream::create(false);
 
   if (try_quantize_encoder(opts, fs::path(out_path), stream, fn, ctx)) {
     gpu::sync_download(stream);

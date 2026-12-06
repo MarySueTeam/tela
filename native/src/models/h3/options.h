@@ -64,20 +64,34 @@ struct Options : engine::Options {
 };
 
 std::filesystem::path find_default_checkpoint(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4 = false);
-std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false);
+inline std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false) {
+  if (models_dir.empty()) return {};
+  const parse::ModelRoot root{models_dir, "explicit"};
+  return find_default_checkpoint(std::span(&root, 1), prefer_nvfp4);
+}
 
 std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4 = false);
-std::filesystem::path find_default_text_encoder(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false);
+inline std::filesystem::path find_default_text_encoder(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false) {
+  if (models_dir.empty()) return k_text_int8_file;
+  const parse::ModelRoot root{models_dir, "explicit"};
+  return find_default_text_encoder(std::span(&root, 1), prefer_nvfp4);
+}
 
 text_encoder::WeightPrecision resolve_text_precision(const Options& options, bool has_fp4);
 
 std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots);
-std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir);
+inline std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir) {
+  if (models_dir.empty()) return {};
+  const parse::ModelRoot root{models_dir, "explicit"};
+  return find_default_image_vae(std::span(&root, 1));
+}
 
 Options parse(const engine::Options& common);
 Options parse(std::span<const std::string_view> pairs, Options options = {});
 
 void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> pdd_sigmas, bool has_audio);
+void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae);
+engine::CodecPaths make_codec_paths(const Options& opts, bool refmod_only = false);
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options);
 
@@ -86,35 +100,5 @@ std::filesystem::path resolve_adapter_overlay(const Options& options);
 bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next, const gpu::Precision& cur_precision,
                          const gpu::Precision& next_precision, const std::vector<lora::File>& cur_eff,
                          const std::vector<lora::File>& next_eff);
-
-struct RefModSource {
-  refmod::Kind kind = refmod::Kind::image;
-  std::filesystem::path path;
-  double megapixels = 0.0;
-};
-
-struct RefModBuildConfig {
-  std::string name;
-  std::string concept_type;
-  std::string description;
-  std::filesystem::path mask;
-  float retention = 1.0f;
-  double max_seconds = 30.0;
-  int max_frames = 0;
-  Dtype dtype = Dtype::f32;
-};
-
-struct RefModBuildSummary {
-  std::filesystem::path output_path;
-  int format_version = 4;
-  int item_count = 0;
-  int total_tokens = 0;
-  double elapsed_ms = 0.0;
-};
-
-RefModBuildSummary build_refmod(std::span<const std::string_view> option_pairs,
-                                std::span<const RefModSource> sources,
-                                std::string_view out_spec,
-                                const RefModBuildConfig& cfg = {});
 
 }

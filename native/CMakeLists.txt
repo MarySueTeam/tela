@@ -262,6 +262,7 @@ add_library(h3_h3_pipeline STATIC
   src/models/h3/codecs.cpp
   src/models/h3/codecopsd.cpp
   src/models/h3/prompt_format.cpp
+  src/models/h3/refmod_cli.cpp
   src/models/h3/pipeline.cpp
 )
 target_link_libraries(h3_h3_pipeline PUBLIC h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_engine_util)

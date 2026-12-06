@@ -131,22 +131,16 @@ inline void partition_startup_options(std::span<const std::string> engine_option
   policy.startup_family_options = parsed.extra;
 
   for (const std::string& o : engine_options) {
-    const std::size_t eq = o.find('=');
-    std::string k = ascii_lower(std::string_view(o).substr(0, eq));
-    std::replace(k.begin(), k.end(), '_', '-');
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
     if (k == "checkpoint" || k == "preset" || k == "reset") continue;
     if (!engine::is_engine_option_key(k)) continue;
     if (k == "preload-codecs") has_preload = true;
-    if (k == "quant" && eq != std::string::npos) {
-      const std::string_view v = std::string_view(o).substr(eq + 1);
+    if (k == "quant" && has_eq) {
       const std::string part = ascii_lower(v.substr(0, v.find('=')));
       if (part != "dit" && part != "attn" && part != "attn-dense" && part != "attn-sparse" && part != "text")
         continue;
     }
-    if (k == "lora" && eq != std::string::npos) {
-      const std::string_view v = std::string_view(o).substr(eq + 1);
-      if (ascii_lower(v).ends_with(":ref")) continue;
-    }
+    if (k == "lora" && has_eq && ascii_lower(v).ends_with(":ref")) continue;
     policy.global_options.push_back(o);
   }
   if (!has_preload) policy.global_options.insert(policy.global_options.begin(), "preload-codecs=on");
@@ -161,9 +155,7 @@ inline std::vector<std::string> build_effective_options(
     eff.insert(eff.end(), policy.startup_family_options.begin(), policy.startup_family_options.end());
   }
   for (const std::string& o : job_opts) {
-    std::string k = ascii_lower(std::string_view(o).substr(0, o.find('=')));
-    std::replace(k.begin(), k.end(), '_', '-');
-    if (k == "checkpoint") continue;
+    if (parse::split_pair(o, true).key == "checkpoint") continue;
     eff.push_back(o);
   }
   return eff;
@@ -297,8 +289,15 @@ inline std::optional<SizeSpec> parse_size(std::string_view text) {
   return std::nullopt;
 }
 
-inline bool has_ext(std::string_view ext, std::initializer_list<std::string_view> list) {
-  return std::find(list.begin(), list.end(), ext) != list.end();
+inline std::optional<RefKind> classify_media_ext(std::string_view ext) noexcept {
+  static constexpr std::string_view k_img[] = {".png", ".jpg", ".jpeg", ".webp", ".bmp"};
+  static constexpr std::string_view k_vid[] = {".mp4", ".mov", ".mkv", ".webm", ".avi"};
+  static constexpr std::string_view k_aud[] = {".wav", ".mp3", ".flac", ".ogg", ".m4a"};
+  auto in = [&](auto& xs) { return std::find(std::begin(xs), std::end(xs), ext) != std::end(xs); };
+  if (in(k_img)) return RefKind::image;
+  if (in(k_vid)) return RefKind::video;
+  if (in(k_aud)) return RefKind::audio;
+  return std::nullopt;
 }
 
 inline ParsedRef parse_ref_spec(const std::string& spec) {
@@ -312,8 +311,13 @@ inline ParsedRef parse_ref_spec(const std::string& spec) {
   if (path_str.empty()) throw std::runtime_error("--ref is missing a file path in '" + spec + "'");
   const std::filesystem::path path(path_str);
   const std::string ext = ascii_lower(path.extension().string());
-
-  if (has_ext(ext, {".png", ".jpg", ".jpeg", ".webp", ".bmp"})) {
+  const auto kind = classify_media_ext(ext);
+  if (!kind) {
+    throw std::runtime_error(
+        "unsupported --ref extension '" + ext + "' for '" + path_str +
+        "' (supported: images .png .jpg .jpeg .webp .bmp; video .mp4 .mov .mkv .webm .avi; audio .wav .mp3 .flac .ogg .m4a)");
+  }
+  if (*kind == RefKind::image) {
     double mp = 0;
     if (size) {
       if (!size->is_wh) {
@@ -327,18 +331,13 @@ inline ParsedRef parse_ref_spec(const std::string& spec) {
     }
     return {RefKind::image, path, mp};
   }
-  if (has_ext(ext, {".mp4", ".mov", ".mkv", ".webm", ".avi"})) {
+  if (*kind == RefKind::video) {
     if (size && size->is_wh) throw std::runtime_error("--ref video size must be <float>mp, got '" + spec + "'");
     if (size && size->mp <= 0) throw std::runtime_error("--ref video size must be positive, got '" + spec + "'");
     return {RefKind::video, path, size ? size->mp : 0.0};
   }
-  if (has_ext(ext, {".wav", ".mp3", ".flac", ".ogg", ".m4a"})) {
-    if (size) throw std::runtime_error("--ref audio does not take a :<size> suffix, got '" + spec + "'");
-    return {RefKind::audio, path, 0};
-  }
-  throw std::runtime_error(
-      "unsupported --ref extension '" + ext + "' for '" + path_str +
-      "' (supported: images .png .jpg .jpeg .webp .bmp; video .mp4 .mov .mkv .webm .avi; audio .wav .mp3 .flac .ogg .m4a)");
+  if (size) throw std::runtime_error("--ref audio does not take a :<size> suffix, got '" + spec + "'");
+  return {RefKind::audio, path, 0};
 }
 
 inline void apply_size_spec(const std::string& value, int& width, int& height, std::vector<std::string>& options,
@@ -390,14 +389,8 @@ inline bool is_image_output_ext(const std::filesystem::path& path) {
 
 inline bool serves_preloaded_codecs(const std::vector<std::string>& engine_options) {
   for (auto opt = engine_options.rbegin(); opt != engine_options.rend(); ++opt) {
-    const std::size_t eq = opt->find('=');
-    if (eq == std::string::npos) continue;
-    std::string key = opt->substr(0, eq);
-    std::replace(key.begin(), key.end(), '_', '-');
-    if (key == "preload-codecs") {
-      const std::string value = opt->substr(eq + 1);
-      return !(value == "off" || value == "0" || value == "false");
-    }
+    const auto [key, value, has_eq] = parse::split_pair(*opt, true);
+    if (has_eq && key == "preload-codecs") return !(value == "off" || value == "0" || value == "false");
   }
   return true;
 }
@@ -550,9 +543,7 @@ inline std::string sniff_image_ext(std::string_view bytes, std::string_view hint
   if (bytes.size() >= 2 && bytes.substr(0, 2) == "BM") return ".bmp";
   if (!hint.empty()) {
     const std::string ext = ascii_lower(std::filesystem::path(hint).extension().string());
-    if (has_ext(ext, {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".mp4", ".mov", ".mkv", ".webm", ".avi",
-                      ".wav", ".mp3", ".flac", ".ogg", ".m4a"}))
-      return ext == ".jpeg" ? std::string(".jpg") : ext;
+    if (classify_media_ext(ext).has_value()) return ext == ".jpeg" ? std::string(".jpg") : ext;
   }
   return ".png";
 }
@@ -1038,18 +1029,15 @@ inline std::string resolve_inline_ref(std::string_view val, const std::filesyste
     const std::string meta = ascii_lower(val.substr(5, comma - 5));
     if (meta.find(";base64") == std::string::npos) throw BadRequest("data: URI must be base64-encoded", "image");
     const std::string raw = base64::decode(val.substr(comma + 1));
-    std::string hint;
-    if (meta.starts_with("image/png")) hint = "a.png";
-    else if (meta.starts_with("image/jpeg") || meta.starts_with("image/jpg")) hint = "a.jpg";
-    else if (meta.starts_with("image/webp")) hint = "a.webp";
-    else if (meta.starts_with("video/mp4")) hint = "a.mp4";
-    else if (meta.starts_with("video/webm")) hint = "a.webm";
-    else if (meta.starts_with("video/quicktime")) hint = "a.mov";
-    else if (meta.starts_with("audio/wav") || meta.starts_with("audio/x-wav")) hint = "a.wav";
-    else if (meta.starts_with("audio/mpeg")) hint = "a.mp3";
-    else if (meta.starts_with("audio/flac")) hint = "a.flac";
-    else if (meta.starts_with("audio/ogg")) hint = "a.ogg";
-    else if (meta.starts_with("audio/mp4")) hint = "a.m4a";
+    static constexpr std::pair<std::string_view, std::string_view> k_mime_hints[] = {
+        {"image/png", "a.png"}, {"image/jpeg", "a.jpg"}, {"image/jpg", "a.jpg"}, {"image/webp", "a.webp"},
+        {"video/mp4", "a.mp4"}, {"video/webm", "a.webm"}, {"video/quicktime", "a.mov"}, {"audio/wav", "a.wav"},
+        {"audio/x-wav", "a.wav"}, {"audio/mpeg", "a.mp3"}, {"audio/flac", "a.flac"}, {"audio/ogg", "a.ogg"},
+        {"audio/mp4", "a.m4a"},
+    };
+    std::string_view hint;
+    for (const auto& [prefix, h] : k_mime_hints)
+      if (meta.starts_with(prefix)) { hint = h; break; }
     return materialize_upload(tmp_dir, seq, raw, hint, tracked).string();
   }
   std::string_view path_part = val;
@@ -1061,11 +1049,8 @@ inline std::string resolve_inline_ref(std::string_view val, const std::filesyste
   }
   std::error_code ec;
   const std::filesystem::path as_path(path_part);
-  if (std::filesystem::exists(as_path, ec) || has_ext(ascii_lower(as_path.extension().string()),
-      {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".mp4", ".mov", ".mkv", ".webm", ".avi",
-       ".wav", ".mp3", ".flac", ".ogg", ".m4a"})) {
+  if (std::filesystem::exists(as_path, ec) || classify_media_ext(ascii_lower(as_path.extension().string())).has_value())
     return std::string(val);
-  }
   const std::string raw = base64::decode(val);
   return materialize_upload(tmp_dir, seq, raw, "a.png", tracked).string();
 }
@@ -1392,6 +1377,17 @@ class ApiRouter {
     return json_response(404, openai_error(404, "model not found: " + std::string(id_suffix), "model"));
   }
 
+  void populate_job_common(const detail::JsonReader& r, std::span<const std::filesystem::path> uploaded_refs,
+                           const std::string& mask_path, std::span<const parse::ModelRoot> roots,
+                           RenderJob& job) const {
+    job.prompt = r.req_str("prompt", "string");
+    detail::parse_common_sampling(r, job);
+    detail::parse_media_fields(r, job);
+    for (const auto& p : uploaded_refs) job.refs.push_back(p.string());
+    if (!mask_path.empty()) job.options.push_back("ref_mask=" + mask_path);
+    detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, roots, job);
+  }
+
   HttpResponse handle_image(const HttpRequest& req, bool require_image) {
     ScopedTempFiles temps;
     std::vector<std::filesystem::path> uploaded_refs;
@@ -1410,15 +1406,9 @@ class ApiRouter {
     else if (out_fmt != "png") throw BadRequest("'output_format' must be png, jpeg, or webp", "output_format");
 
     RenderJob job;
-    job.prompt = r.req_str("prompt", "string");
-    detail::parse_common_sampling(r, job);
-    detail::parse_media_fields(r, job);
-    for (const auto& p : uploaded_refs) job.refs.push_back(p.string());
-    if (!mask_path.empty()) job.options.push_back("ref_mask=" + mask_path);
+    populate_job_common(r, uploaded_refs, mask_path, active_model_roots(), job);
     if (require_image && job.refs.empty())
       throw BadRequest("at least one 'image' or 'ref' is required for edits", "image");
-    const auto roots = active_model_roots();
-    detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, roots, job);
     job.frames = 1;
     detail::validate_job_geometry(job);
 
@@ -1482,13 +1472,8 @@ class ApiRouter {
     try {
       const nlohmann::json j = detail::parse_request_fields(req, work_dir_, seq_, uploaded_refs, mask_path, owned_inputs);
       const detail::JsonReader r{j};
-      job.prompt = r.req_str("prompt", "string");
-      detail::parse_common_sampling(r, job);
-      detail::parse_media_fields(r, job);
-      for (const auto& p : uploaded_refs) job.refs.push_back(p.string());
-      if (!mask_path.empty()) job.options.push_back("ref_mask=" + mask_path);
       const auto roots = active_model_roots();
-      detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, roots, job);
+      populate_job_common(r, uploaded_refs, mask_path, roots, job);
       const std::optional<engine::ModelSpec> spec = lookup_model_spec(job.model, roots);
       if (spec && !spec->supports_video) {
         throw BadRequest("model '" + job.model + "' (" + std::string(spec->family ? spec->family : "") +

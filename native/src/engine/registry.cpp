@@ -9,7 +9,7 @@
 namespace h3::engine {
 
 int run_refmod_cli(int argc, char** argv) {
-  return model::run_refmod_cli(argc, argv);
+  return refmod::run_cli(argc, argv);
 }
 
 namespace detail {

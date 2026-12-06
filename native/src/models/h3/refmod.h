@@ -113,11 +113,6 @@ std::filesystem::path resolve_save_path(std::string_view out_spec, const std::fi
 std::vector<Item> load(const std::filesystem::path& path, ComponentFilter filter = ComponentFilter::all);
 void save(const std::filesystem::path& path, std::span<const Item> items, std::string_view bundle_name = {},
           Dtype store_dtype = Dtype::f32);
-
-}
-
-namespace h3::model {
-
-int run_refmod_cli(int argc, char** argv);
+int run_cli(int argc, char** argv);
 
 }

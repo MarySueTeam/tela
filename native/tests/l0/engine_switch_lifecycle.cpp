@@ -167,27 +167,7 @@ bool try_quantize_encoder(const Options&, const std::filesystem::path&, cudaStre
 
 namespace {
 
-struct VramScope {
-  bool discrete = false;
-  std::size_t pins0 = 0, free0 = 0;
-
-  VramScope() : pins0(Pinned::total_pinned_bytes()) {
-    int dev = 0, integrated = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
-    discrete = (integrated == 0);
-    std::size_t total = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free0, &total));
-  }
-
-  void check_clean(const char* label) const {
-    require(Pinned::total_pinned_bytes() == pins0, std::string(label) + ": pinned bytes leaked");
-    if (!discrete) return;
-    std::size_t free_now = 0, total = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_now, &total));
-    require(free_now + 64 * k_mib >= free0, std::string(label) + ": VRAM leaked");
-  }
-};
+using test_gpu::VramScope;
 
 std::size_t find_event(const std::vector<std::string>& ev, std::string_view name, std::size_t from = 0) {
   for (std::size_t i = from; i < ev.size(); ++i)

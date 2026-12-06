@@ -33,27 +33,7 @@ using namespace h3;
 namespace fs = std::filesystem;
 constexpr std::size_t k_mib = std::size_t(1) << 20;
 
-struct VramScope {
-  bool discrete = false;
-  std::size_t pins0 = 0, free0 = 0;
-
-  VramScope() : pins0(Pinned::total_pinned_bytes()) {
-    int dev = 0, integrated = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
-    discrete = (integrated == 0);
-    std::size_t total = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free0, &total));
-  }
-
-  void check_clean(const char* label) const {
-    check::require(Pinned::total_pinned_bytes() == pins0, std::string(label) + ": pinned bytes leaked");
-    if (!discrete) return;
-    std::size_t free_now = 0, total = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_now, &total));
-    check::require(free_now + 64 * k_mib >= free0, std::string(label) + ": VRAM leaked");
-  }
-};
+using test_gpu::VramScope;
 
 void write_raw(const fs::path& path, std::string_view data) {
   std::FILE* f = os::open_file_write(path);

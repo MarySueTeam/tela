@@ -16,12 +16,15 @@ bool is_lora_tensor_name(std::string_view sv) noexcept {
 bool is_dit_overlay_tensor_name(std::string_view name) noexcept {
   if (name.starts_with("dwd_") || is_lora_tensor_name(name)) return false;
   const std::string_view bare = lora::strip_prefixes(name);
-  return bare.starts_with("blocks.") || bare.starts_with("token_refiner.") || bare.starts_with("final_layer.") ||
-         bare.starts_with("video_patch_proj.") || bare.starts_with("audio_patch_proj.") ||
-         bare.starts_with("condition_proj.") || bare == "adaln_t_table" || bare == "rope.inv_freq" ||
-         bare.starts_with("transformer_blocks.") || bare.starts_with("norm_out.") || bare.starts_with("proj_out.") ||
-         bare.starts_with("audio_proj_out.") || bare.starts_with("proj_in.") || bare.starts_with("audio_proj_in.") ||
-         bare.starts_with("context_embedder.") || bare == "time_embedder.table";
+  if (bare == "adaln_t_table" || bare == "rope.inv_freq" || bare == "time_embedder.table") return true;
+  static constexpr std::string_view k_prefixes[] = {
+      "blocks.", "token_refiner.", "final_layer.", "video_patch_proj.", "audio_patch_proj.",
+      "condition_proj.", "transformer_blocks.", "norm_out.", "proj_out.", "audio_proj_out.",
+      "proj_in.", "audio_proj_in.", "context_embedder.",
+  };
+  for (std::string_view p : k_prefixes)
+    if (bare.starts_with(p)) return true;
+  return false;
 }
 
 template <class Pred>

@@ -161,6 +161,23 @@ const Linear* find_linear(const std::unordered_map<std::string, const Linear*>& 
   return nullptr;
 }
 
+enum class TensorKind : std::uint8_t { none, down, up, alpha };
+
+struct ClassifiedTensor {
+  TensorKind kind = TensorKind::none;
+  std::string_view suffix;
+  SuffixPair pair{};
+};
+
+ClassifiedTensor classify_tensor_suffix(std::string_view sv) noexcept {
+  for (const SuffixPair& sp : suffix_pairs) {
+    if (sv.ends_with(sp.down)) return {TensorKind::down, sp.down, sp};
+    if (sv.ends_with(sp.up)) return {TensorKind::up, sp.up, sp};
+  }
+  if (sv.ends_with(alpha_suffix)) return {TensorKind::alpha, alpha_suffix, {}};
+  return {};
+}
+
 }
 
 Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy) {
@@ -179,59 +196,36 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
     (void)metadata_alpha(map, file.path);
     for (const std::string& name : map.names()) {
       const std::string_view sv(name);
-      enum class Kind { none, down, up, alpha } kind = Kind::none;
-      std::string_view suffix;
-      SuffixPair pair{};
-      for (const SuffixPair& sp : suffix_pairs) {
-        if (sv.ends_with(sp.down)) {
-          kind = Kind::down;
-          suffix = sp.down;
-          pair = sp;
-          break;
-        }
-        if (sv.ends_with(sp.up)) {
-          kind = Kind::up;
-          suffix = sp.up;
-          pair = sp;
-          break;
-        }
-      }
-      if (kind == Kind::none && sv.ends_with(alpha_suffix)) {
-        kind = Kind::alpha;
-        suffix = alpha_suffix;
-      }
-      if (kind == Kind::none) {
+      const ClassifiedTensor ct = classify_tensor_suffix(sv);
+      if (ct.kind == TensorKind::none) {
         if (is_overlay_tensor(sv, policy, by_key)) continue;
         throw std::runtime_error(file.path.string() + ": tensor '" + name +
                                  "' is not <key>.lora_A/.lora_B.weight, <key>.lora_down/.lora_up.weight or <key>.alpha");
       }
-      const std::string_view raw_key = sv.substr(0, sv.size() - suffix.size());
+      const std::string_view raw_key = sv.substr(0, sv.size() - ct.suffix.size());
       const std::string_view canonical = strip_prefixes(raw_key);
       const Linear* target = find_linear(by_key, canonical);
       int row_offset = 0;
-      bool swap_up_halves = false;
-      bool from_alias = false;
+      bool swap_up_halves = false, from_alias = false;
       if (!target && policy.alias) {
         std::optional<Alias> alias = policy.alias(canonical);
         if (!alias && canonical != raw_key) alias = policy.alias(raw_key);
         if (alias) {
           target = find_linear(by_key, alias->target_key);
-          row_offset = alias->row_offset;
-          swap_up_halves = alias->swap_up_halves;
-          from_alias = true;
+          row_offset = alias->row_offset, swap_up_halves = alias->swap_up_halves, from_alias = true;
         }
       }
       if (!target)
         throw std::runtime_error(file.path.string() + ": tensor '" + name + "' (key '" + std::string(raw_key) +
                                  "') names no linear of the model");
-      if (kind == Kind::down) {
-        check_factors(file, map, *target, raw_key, pair, row_offset, from_alias);
+      if (ct.kind == TensorKind::down) {
+        check_factors(file, map, *target, raw_key, ct.pair, row_offset, from_alias);
         stack.by_target[target->key].push_back(
-            {file_idx, std::string(raw_key), pair.down, pair.up, row_offset, swap_up_halves});
-      } else if (kind == Kind::up) {
-        if (!map.has(std::string(raw_key) + std::string(pair.down)))
+            {file_idx, std::string(raw_key), ct.pair.down, ct.pair.up, row_offset, swap_up_halves});
+      } else if (ct.kind == TensorKind::up) {
+        if (!map.has(std::string(raw_key) + std::string(ct.pair.down)))
           throw std::runtime_error(file.path.string() + ": key '" + std::string(raw_key) + "': '" + name +
-                                   "' has no " + std::string(pair.down));
+                                   "' has no " + std::string(ct.pair.down));
       } else {
         if (!has_any_down(map, raw_key))
           throw std::runtime_error(file.path.string() + ": key '" + std::string(raw_key) + "': '" + name +

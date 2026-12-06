@@ -51,10 +51,7 @@ constexpr char k_w4_magic[8] = {'H', '3', 'T', 'E', 'W', '4', 'G', '3'};
 constexpr std::uint64_t k_w4_version = 5;
 constexpr std::array<std::string_view, 1> k_empty_root = {""};
 
-void release_checkpoint_pages(const Safetensors& st) noexcept {
-  st.advise_dontneed();
-  os::trim_working_set(std::size_t(256) << 20);
-}
+using detail::release_checkpoint_pages;
 
 std::optional<KeyPrefix> detect_key_prefix(const Safetensors& st) {
   if (st.has("model.language_model.layers.0.input_layernorm.weight")) return KeyPrefix::model_language_model;
@@ -905,10 +902,44 @@ void push_view_spec(std::vector<TensorSpec>& specs, const Safetensors& src, cons
   specs.push_back({name, dtype_name(v.dtype), v.shape, v.bytes});
 }
 
+void write_host_view(SafetensorsStreamWriter& writer, const Safetensors& src, const std::string& name,
+                     bool release_pages = false) {
+  const TensorView& v = src.at(name);
+  writer.write_host(v.data, v.bytes);
+  if (release_pages) {
+    src.advise_dontneed(v.data, v.bytes);
+    os::trim_working_set(std::size_t(256) << 20);
+  }
+}
+
 void append_embed_specs(std::vector<TensorSpec>& specs, const std::string& lm, std::size_t vocab_rows, int hidden) {
   const auto vr = static_cast<std::int64_t>(vocab_rows);
   specs.push_back({lm + "embed_tokens.weight", "I8", {vr, hidden}, std::uint64_t(vocab_rows) * std::uint64_t(hidden)});
   specs.push_back({lm + "embed_tokens.weight_scale", "F32", {vr, 1}, std::uint64_t(vocab_rows) * sizeof(float)});
+}
+
+Safetensors open_export_source(const fs::path& checkpoint) {
+  Safetensors src(checkpoint);
+  if (!is_qwen3vl_checkpoint(src)) throw std::runtime_error(checkpoint.string() + ": not a Qwen3-VL checkpoint");
+  if (is_w4a8_checkpoint(src) || is_nvfp4_checkpoint(src))
+    throw std::runtime_error(checkpoint.string() + ": checkpoint is already quantized");
+  return src;
+}
+
+template <class CarveFn>
+void carve_arena(Arena& scratch, CarveFn&& carve) {
+  Bump meas = Bump::measure();
+  carve(meas);
+  scratch.resize(meas.bytes());
+  Bump bump = Bump::over(scratch.at(0), scratch.capacity());
+  carve(bump);
+}
+
+void log_export_progress(const char* tag, int layer, int total_layers, std::chrono::steady_clock::time_point t0) {
+  if ((layer + 1) % 10 == 0 || layer + 1 == total_layers) {
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    log(tag, std::format("exporting [{}/{}] ({:.1f} s)", layer + 1, total_layers, sec));
+  }
 }
 
 template <class WalkSize, class WalkLoad, class PostPack>
@@ -1647,19 +1678,14 @@ Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_visio
 void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStream_t stream,
                  const W4A8ExportOptions& opts) {
   const auto t0 = std::chrono::steady_clock::now();
-  const Safetensors file(checkpoint);
-  if (!is_qwen3vl_checkpoint(file))
-    throw std::runtime_error(checkpoint.string() + ": not a Qwen3-VL checkpoint");
-  if (is_w4a8_checkpoint(file) || is_nvfp4_checkpoint(file))
-    throw std::runtime_error(checkpoint.string() + ": checkpoint is already quantized");
+  const Safetensors file = open_export_source(checkpoint);
   if (opts.group_size != 64 && opts.group_size != 128 && opts.group_size != 256)
     throw std::runtime_error("text_w4a8 export: unsupported group_size " + std::to_string(opts.group_size));
   if (opts.rank < 0 || opts.rank > linear::int4::max_rank || (opts.rank % 8) != 0)
     throw std::runtime_error("text_w4a8 export: rank must be 0..64 and multiple of 8");
 
   const Config cfg = Config::load(file);
-  const std::string lm(cfg.lm_root());
-  const std::string vis(cfg.visual_root());
+  const std::string lm(cfg.lm_root()), vis(cfg.visual_root());
   const auto projs = fused_projs(cfg);
   const auto norm_sufs = lm_norm_suffixes(cfg);
 
@@ -1691,7 +1717,7 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
   const detail::EmbedMeta embed_meta = detail::read_embed_meta(file);
 
   std::vector<TensorSpec> specs;
-  specs.reserve(visual_names.size() + 3 + std::size_t(cfg.layers) * (norm_sufs.size() + 4 * 5));
+  specs.reserve(visual_names.size() + 3 + std::size_t(cfg.layers) * (norm_sufs.size() + 20));
   for (const std::string& name : visual_names) push_view_spec(specs, file, name);
   append_embed_specs(specs, lm, embed_meta.vocab_rows, cfg.hidden);
   if (cfg.has_final_norm) push_view_spec(specs, file, lm + "norm.weight");
@@ -1736,58 +1762,38 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
     meta.emplace_back("minimax_h3_te", it->second);
 
   SafetensorsStreamWriter writer(out_path, specs, meta);
-
-  for (const std::string& name : visual_names) {
-    const TensorView& v = file.at(name);
-    writer.write_host(v.data, v.bytes);
-  }
+  for (const std::string& name : visual_names) write_host_view(writer, file, name);
   write_embed_i8(file, cfg, embed_meta, writer, false);
-  if (cfg.has_final_norm) {
-    const TensorView& nv = file.at(lm + "norm.weight");
-    writer.write_host(nv.data, nv.bytes);
-  }
+  if (cfg.has_final_norm) write_host_view(writer, file, lm + "norm.weight");
 
   const int max_rows = std::max(2 * cfg.ffn, cfg.qkv_rows());
   const int max_cols = std::max({cfg.ffn, cfg.q_dim(), cfg.hidden});
-  const std::size_t max_elems = std::size_t(max_rows) * cfg.hidden;
   std::size_t max_out_bytes = 0;
   for (const FusedProjSpec& sp : projs)
     max_out_bytes = std::max(max_out_bytes, linear::int4::weight_bytes(sp.rows, sp.cols, opts.rank, opts.group_size));
 
   linear::int4::CalibrateOptions cal_opts{
-      .rank = opts.rank,
-      .boundary_rank = opts.rank,
-      .boundary_blocks = 0,
-      .group_size = opts.group_size,
-      .gamma = has_smooth ? opts.gamma : 0.0f,
-      .iters = opts.iters,
-      .damping = opts.damping,
-      .clip_w = opts.clip_w,
-      .diag_gptq = opts.diag_gptq,
-      .alpha = opts.smooth_alpha,
+      .rank = opts.rank, .boundary_rank = opts.rank, .boundary_blocks = 0, .group_size = opts.group_size,
+      .gamma = has_smooth ? opts.gamma : 0.0f, .iters = opts.iters, .damping = opts.damping,
+      .clip_w = opts.clip_w, .diag_gptq = opts.diag_gptq, .alpha = opts.smooth_alpha,
   };
   linear::int4::Calibrator calibrator(max_rows, max_cols, opts.rank, cal_opts);
 
   std::unique_ptr<linear::hessian_gptq::Engine> hess_eng_small;
   int max_hess_k = 0;
-  for (const auto& [name, entry] : hess_entries) {
+  for (const auto& [name, entry] : hess_entries)
     if (entry.dim <= cfg.q_dim()) max_hess_k = std::max(max_hess_k, entry.dim);
-  }
-  if (use_hess && max_hess_k > 0) {
+  if (use_hess && max_hess_k > 0)
     hess_eng_small = std::make_unique<linear::hessian_gptq::Engine>(max_rows, max_hess_k, std::max(opts.rank, 8));
-  }
 
   Arena scratch;
-  float* d_w_fp32 = nullptr;
+  float *d_w_fp32 = nullptr, *d_i8_scale = nullptr, *d_tri_f32 = nullptr;
   std::uint8_t* d_stage = nullptr;
-  float* d_i8_scale = nullptr;
   __nv_bfloat16* d_x_rms = nullptr;
   std::byte* d_out = nullptr;
-  float* d_tri_f32 = nullptr;
   double* d_h_f64 = nullptr;
-
-  auto layout_scratch = [&](Bump& b) {
-    d_w_fp32 = b.alloc<float>(max_elems);
+  carve_arena(scratch, [&](Bump& b) {
+    d_w_fp32 = b.alloc<float>(std::size_t(max_rows) * cfg.hidden);
     d_stage = b.alloc<std::uint8_t>(std::size_t(cfg.ffn) * cfg.hidden * sizeof(__nv_bfloat16));
     d_i8_scale = b.alloc<float>(std::size_t(max_rows));
     d_x_rms = b.alloc<__nv_bfloat16>(std::size_t(max_cols));
@@ -1796,19 +1802,11 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
       d_tri_f32 = b.alloc<float>(model::hessian::upper_tri_elems(max_hess_k));
       d_h_f64 = b.alloc<double>(std::size_t(max_hess_k) * max_hess_k);
     }
-  };
-  Bump measure = Bump::measure();
-  layout_scratch(measure);
-  scratch.resize(measure.bytes());
-  Bump bump = Bump::over(scratch.at(0), scratch.capacity());
-  layout_scratch(bump);
+  });
 
   for (int layer = 0; layer < cfg.layers; ++layer) {
     const std::string p = lm + "layers." + std::to_string(layer) + ".";
-    for (const char* norm_name : norm_sufs) {
-      const TensorView& nv = file.at(p + norm_name);
-      writer.write_host(nv.data, nv.bytes);
-    }
+    for (const char* norm_name : norm_sufs) write_host_view(writer, file, p + norm_name);
 
     for (int pi = 0; pi < 4; ++pi) {
       const FusedProjSpec& sp = projs[std::size_t(pi)];
@@ -1828,12 +1826,8 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
         CUDA_CHECK(cudaMemcpyAsync(d_tri_f32, tri.data(), tri.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
         model::hessian::unpack_upper_tri_f64_dev(d_tri_f32, d_h_f64, sp.cols, stream);
         const linear::hessian_gptq::Int4Config hcfg{
-            .rank = opts.rank,
-            .group_size = opts.group_size,
-            .outer_iters = opts.iters,
-            .damping = opts.damping,
-            .smooth_alpha = opts.smooth_alpha,
-            .compute_baseline = false,
+            .rank = opts.rank, .group_size = opts.group_size, .outer_iters = opts.iters,
+            .damping = opts.damping, .smooth_alpha = opts.smooth_alpha, .compute_baseline = false,
         };
         const auto res =
             hess_eng_small->calibrate_int4_layer(d_w_fp32, x_rms_ptr, d_h_f64, sp.rows, sp.cols, hcfg, stream);
@@ -1858,21 +1852,16 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
         if (has_smooth) writer.write_dev(raw.smooth_scale, std::size_t(sp.cols) * sizeof(__nv_bfloat16), stream);
       }
     }
-
-    if ((layer + 1) % 10 == 0 || layer + 1 == cfg.layers) {
-      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      log("text_w4a8", std::format("exporting [{}/{}] ({:.1f} s)", layer + 1, cfg.layers, sec));
-    }
+    log_export_progress("text_w4a8", layer, cfg.layers, t0);
   }
 
   gpu::sync_setup(stream);
   writer.finish();
   release_checkpoint_pages(file);
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  const double gb = double(fs::file_size(out_path)) / 1e9;
-  log("text_w4a8", std::format("exported ({:.2f} GB · g={} · r={} · smooth={} · hess={} · {:.2f} s · {})", gb,
-                               opts.group_size, opts.rank, has_smooth ? "on" : "off", use_hess ? "on" : "off", sec,
-                               out_path.string()));
+  log("text_w4a8", std::format("exported ({:.2f} GB · g={} · r={} · smooth={} · hess={} · {:.2f} s · {})",
+                               double(fs::file_size(out_path)) / 1e9, opts.group_size, opts.rank,
+                               has_smooth ? "on" : "off", use_hess ? "on" : "off", sec, out_path.string()));
 }
 
 Host load_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision, bool load_vision,
@@ -1914,15 +1903,10 @@ void export_nvfp4(const fs::path& checkpoint, const fs::path& out_path, cudaStre
   if (hadamard != 0 && hadamard != linear::nvfp4::k_block_elems)
     throw std::invalid_argument("text_encoder::export_nvfp4: hadamard must be 0 or 16");
   const auto t0 = std::chrono::steady_clock::now();
-  const Safetensors src(checkpoint);
-  if (!is_qwen3vl_checkpoint(src))
-    throw std::runtime_error(checkpoint.string() + ": not a Qwen3-VL checkpoint");
-  if (is_nvfp4_checkpoint(src) || is_w4a8_checkpoint(src))
-    throw std::runtime_error(checkpoint.string() + ": checkpoint is already quantized");
+  const Safetensors src = open_export_source(checkpoint);
 
   const Config cfg = Config::load(src);
-  const std::string lm(cfg.lm_root());
-  const std::string vis(cfg.visual_root());
+  const std::string lm(cfg.lm_root()), vis(cfg.visual_root());
   const auto projs = fused_projs(cfg);
   const auto norm_sufs = lm_norm_suffixes(cfg);
 
@@ -1947,58 +1931,35 @@ void export_nvfp4(const fs::path& checkpoint, const fs::path& out_path, cudaStre
   }
 
   std::vector<std::pair<std::string, std::string>> meta = {
-      {"format", "nvfp4"},
-      {"self_contained", "true"},
-      {"model_family", "qwen3vl"},
-      {"block_size", std::to_string(linear::nvfp4::k_block_elems)},
-      {"scale_dtype", "F8_E4M3"},
+      {"format", "nvfp4"}, {"self_contained", "true"}, {"model_family", "qwen3vl"},
+      {"block_size", std::to_string(linear::nvfp4::k_block_elems)}, {"scale_dtype", "F8_E4M3"},
       {"hadamard", hadamard == linear::nvfp4::k_block_elems ? "16" : "none"},
       {"weight_scale_search", search_4over6 ? "4over6" : "absmax"},
-      {"embed_dtype", "I8"},
-      {"vision_dtype", "BF16"},
+      {"embed_dtype", "I8"}, {"vision_dtype", "BF16"},
   };
   if (const auto it = src.metadata().find("minimax_h3_te"); it != src.metadata().end())
     meta.emplace_back("minimax_h3_te", it->second);
 
   SafetensorsStreamWriter writer(out_path, specs, meta);
   write_embed_i8(src, cfg, embed_meta, writer, true);
-  if (cfg.has_final_norm) {
-    const TensorView& v = src.at(lm + "norm.weight");
-    writer.write_host(v.data, v.bytes);
-  }
-  for (const std::string& name : visual_names) {
-    const TensorView& v = src.at(name);
-    writer.write_host(v.data, v.bytes);
-    src.advise_dontneed(v.data, v.bytes);
-    os::trim_working_set(std::size_t(256) << 20);
-  }
+  if (cfg.has_final_norm) write_host_view(writer, src, lm + "norm.weight");
+  for (const std::string& name : visual_names) write_host_view(writer, src, name, true);
 
   const int max_rows = std::max(2 * cfg.ffn, cfg.qkv_rows());
-  float* d_f32 = nullptr;
-  std::uint8_t* d_stage = nullptr;
-  float* d_scale = nullptr;
-  std::uint8_t* d_nvfp4 = nullptr;
-  std::uint8_t* d_scales_lin = nullptr;
-  auto carve = [&](Bump& b) {
+  float *d_f32 = nullptr, *d_scale = nullptr;
+  std::uint8_t *d_stage = nullptr, *d_nvfp4 = nullptr, *d_scales_lin = nullptr;
+  Arena scratch;
+  carve_arena(scratch, [&](Bump& b) {
     d_f32 = b.alloc<float>(std::size_t(max_rows) * cfg.hidden);
     d_stage = b.alloc<std::uint8_t>(std::size_t(cfg.ffn) * cfg.hidden * sizeof(__nv_bfloat16));
     d_scale = b.alloc<float>(std::size_t(max_rows));
     d_nvfp4 = b.alloc<std::uint8_t>(linear::nvfp4::weight_bytes(max_rows, cfg.hidden));
     d_scales_lin = b.alloc<std::uint8_t>(std::size_t(max_rows) * (cfg.hidden / linear::nvfp4::k_block_elems));
-  };
-  Bump meas = Bump::measure();
-  carve(meas);
-  Arena scratch;
-  scratch.resize(meas.bytes());
-  Bump bump = Bump::over(scratch.at(0), scratch.capacity());
-  carve(bump);
+  });
 
   for (int layer = 0; layer < cfg.layers; ++layer) {
     const std::string p = lm + "layers." + std::to_string(layer) + ".";
-    for (const char* suf : norm_sufs) {
-      const TensorView& v = src.at(p + suf);
-      writer.write_host(v.data, v.bytes);
-    }
+    for (const char* suf : norm_sufs) write_host_view(writer, src, p + suf);
     for (int pi = 0; pi < 4; ++pi) {
       const FusedProjSpec& sp = projs[std::size_t(pi)];
       dequant_fused_proj(src, cfg, p, pi, d_stage, d_scale, d_f32, stream, true);
@@ -2009,18 +1970,15 @@ void export_nvfp4(const fs::path& checkpoint, const fs::path& out_path, cudaStre
       writer.write_dev(d_scales_lin, std::size_t(sp.rows) * (sp.cols / linear::nvfp4::k_block_elems), stream);
       writer.write_dev(out_w.scale, sizeof(float), stream);
     }
-    if ((layer + 1) % 10 == 0 || layer + 1 == cfg.layers) {
-      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      log("text_nvfp4", std::format("exporting [{}/{}] ({:.1f} s)", layer + 1, cfg.layers, sec));
-    }
+    log_export_progress("text_nvfp4", layer, cfg.layers, t0);
   }
 
   gpu::sync_setup(stream);
   writer.finish();
   release_checkpoint_pages(src);
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  const double gb = double(fs::file_size(out_path)) / 1e9;
-  log("text_nvfp4", std::format("exported self-contained ({:.2f} GB · hadamard={} · search={} · {:.2f} s · {})", gb,
+  log("text_nvfp4", std::format("exported self-contained ({:.2f} GB · hadamard={} · search={} · {:.2f} s · {})",
+                                double(fs::file_size(out_path)) / 1e9,
                                 hadamard == linear::nvfp4::k_block_elems ? "16" : "none",
                                 search_4over6 ? "4over6" : "absmax", sec, out_path.string()));
 }

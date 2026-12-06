@@ -439,6 +439,11 @@ inline void release_mapped_pages(const os::MappedFile& file) noexcept {
   os::trim_working_set(std::size_t(256) << 20);
 }
 
+inline void release_checkpoint_pages(const Safetensors& st) noexcept {
+  st.advise_dontneed();
+  os::trim_working_set(std::size_t(256) << 20);
+}
+
 }
 
 }

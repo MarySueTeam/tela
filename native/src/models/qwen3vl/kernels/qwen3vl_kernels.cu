@@ -631,26 +631,20 @@ void dequantize_nvfp4_coded_f32(const linear::Coded& x, linear::Path path, float
   if (x.rows <= 0) return;
   if (!x.codes || !x.block_scale || !out || (path == linear::Path::base && !x.scale))
     throw std::invalid_argument("dequantize_nvfp4_coded_f32: null pointer");
-  const bool h16 = (x.hadamard == linear::nvfp4::k_block_elems);
-  if (path == linear::Path::w4a8) {
-    const int s_stride = x.scale_stride > 0 ? x.scale_stride : linear::nvfp4::mxfp8_scale_stride(x.rows);
-    const auto* codes = static_cast<const std::uint8_t*>(x.codes);
-    const auto* sfs = reinterpret_cast<const std::uint16_t*>(x.block_scale);
-    if (h16)
-      dequantize_coded_mxfp8_kernel<true><<<x.rows, k_block_threads, 0, stream>>>(codes, sfs, out, x.cols, s_stride);
-    else
-      dequantize_coded_mxfp8_kernel<false><<<x.rows, k_block_threads, 0, stream>>>(codes, sfs, out, x.cols, s_stride);
-  } else {
-    const int s_stride = x.scale_stride > 0 ? x.scale_stride : linear::nvfp4::scale_row_stride(x.rows);
-    const auto* codes = static_cast<const std::uint8_t*>(x.codes);
-    const auto* sfs = reinterpret_cast<const std::uint32_t*>(x.block_scale);
-    if (h16)
-      dequantize_coded_nvfp4_kernel<true><<<x.rows, k_block_threads, 0, stream>>>(codes, sfs, x.scale, out, x.cols,
-                                                                                  s_stride);
-    else
-      dequantize_coded_nvfp4_kernel<false><<<x.rows, k_block_threads, 0, stream>>>(codes, sfs, x.scale, out, x.cols,
-                                                                                   s_stride);
-  }
+  const auto* codes = static_cast<const std::uint8_t*>(x.codes);
+  auto launch = [&]<bool H16>() {
+    if (path == linear::Path::w4a8) {
+      const int s_stride = x.scale_stride > 0 ? x.scale_stride : linear::nvfp4::mxfp8_scale_stride(x.rows);
+      dequantize_coded_mxfp8_kernel<H16><<<x.rows, k_block_threads, 0, stream>>>(
+          codes, reinterpret_cast<const std::uint16_t*>(x.block_scale), out, x.cols, s_stride);
+    } else {
+      const int s_stride = x.scale_stride > 0 ? x.scale_stride : linear::nvfp4::scale_row_stride(x.rows);
+      dequantize_coded_nvfp4_kernel<H16><<<x.rows, k_block_threads, 0, stream>>>(
+          codes, reinterpret_cast<const std::uint32_t*>(x.block_scale), x.scale, out, x.cols, s_stride);
+    }
+  };
+  if (x.hadamard == linear::nvfp4::k_block_elems) launch.template operator()<true>();
+  else launch.template operator()<false>();
   CUDA_CHECK(cudaGetLastError());
 }
 
