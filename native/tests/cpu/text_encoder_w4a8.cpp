@@ -1,6 +1,6 @@
 #include "check.h"
 #include "core/safetensors.h"
-#include "engine/options.h"
+#include "models/h3/options.h"
 #include "models/qwen3vl/qwen3vl.h"
 
 #include <cuda_bf16.h>
@@ -106,29 +106,29 @@ void check_embed_i8_scale_shapes_and_auto_pick() {
     std::ofstream f(p, std::ios::binary);
     f << "x";
   };
-  require(engine::find_default_text_encoder(dir) == engine::k_text_int8_file,
+  require(model::find_default_text_encoder(dir) == model::k_text_int8_file,
           "empty models dir must fall back to INT8 filename");
-  const fs::path i8_file = dir / "text_encoders" / engine::k_text_int8_file;
+  const fs::path i8_file = dir / "text_encoders" / model::k_text_int8_file;
   touch(i8_file);
-  require(engine::find_default_text_encoder(dir) == i8_file, "INT8-only models dir must pick INT8");
-  const fs::path w4_file = dir / "text_encoders" / engine::k_text_w4a8_file;
+  require(model::find_default_text_encoder(dir) == i8_file, "INT8-only models dir must pick INT8");
+  const fs::path w4_file = dir / "text_encoders" / model::k_text_w4a8_file;
   touch(w4_file);
-  require(engine::find_default_text_encoder(dir) == w4_file, "installed W4A8 must take priority over INT8");
+  require(model::find_default_text_encoder(dir) == w4_file, "installed W4A8 must take priority over INT8");
 
   const fs::path root_tela = dir / "root_tela";
   const fs::path root_comfy = dir / "root_comfy";
   fs::create_directories(root_tela / "text_encoders");
   fs::create_directories(root_comfy / "text_encoders");
   const parse::ModelRoot roots[2] = {{root_tela, "tela"}, {root_comfy, "comfyui"}};
-  const fs::path tela_i8 = root_tela / "text_encoders" / engine::k_text_int8_file;
-  const fs::path comfy_w4 = root_comfy / "text_encoders" / engine::k_text_w4a8_file;
-  const fs::path tela_w4 = root_tela / "text_encoders" / engine::k_text_w4a8_file;
+  const fs::path tela_i8 = root_tela / "text_encoders" / model::k_text_int8_file;
+  const fs::path comfy_w4 = root_comfy / "text_encoders" / model::k_text_w4a8_file;
+  const fs::path tela_w4 = root_tela / "text_encoders" / model::k_text_w4a8_file;
   touch(tela_i8);
-  require(engine::find_default_text_encoder(roots) == tela_i8, "multi-root INT8-only must pick tela root");
+  require(model::find_default_text_encoder(roots) == tela_i8, "multi-root INT8-only must pick tela root");
   touch(comfy_w4);
-  require(engine::find_default_text_encoder(roots) == comfy_w4, "W4A8 in comfyui root must beat INT8 in tela root");
+  require(model::find_default_text_encoder(roots) == comfy_w4, "W4A8 in comfyui root must beat INT8 in tela root");
   touch(tela_w4);
-  require(engine::find_default_text_encoder(roots) == tela_w4, "W4A8 in tela root must beat W4A8 in comfyui root");
+  require(model::find_default_text_encoder(roots) == tela_w4, "W4A8 in tela root must beat W4A8 in comfyui root");
 
   const fs::path tok_dir = check::repo("native/assets/qwen2-tokenizer");
   const std::vector<std::int8_t> embed_codes(std::size_t(4) * te::hidden, 10);

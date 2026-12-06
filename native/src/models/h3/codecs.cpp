@@ -1,4 +1,4 @@
-#include "engine/stages.h"
+#include "models/h3/stages.h"
 
 #include "core/check.h"
 #include "core/duty.h"
@@ -128,10 +128,6 @@ const char* vae_dec_label(vae::DecodePrecision prec) {
   return "int8";
 }
 
-}
-
-void check_file(const fs::path& file, const char* what) {
-  if (!fs::exists(file)) throw std::runtime_error(std::string(what) + " not found: " + file.string());
 }
 
 struct Codecs::Impl {

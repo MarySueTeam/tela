@@ -1,6 +1,7 @@
 #include "serve.h"
 
 #include "engine/options.h"
+#include "models/h3/options.h"
 
 #include <cuda_runtime.h>
 
@@ -248,7 +249,7 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
     if (!job.audio.empty()) eff_options.push_back("audio=" + job.audio);
     eff_options.insert(eff_options.end(), job.options.begin(), job.options.end());
     std::vector<std::string_view> views(eff_options.begin(), eff_options.end());
-    const engine::Options parsed = engine::parse(views);
+    const model::Options parsed = model::parse(views);
     if ((!parsed.first_frame.empty() || !parsed.last_frame.empty()) && (!refs.sheets.empty() || !refs.guides.empty()))
       throw std::runtime_error("first_frame/last_frame cannot be combined with ref images or guide video");
     if ((!parsed.first_frame.empty() || !parsed.last_frame.empty()) && frames == 1)

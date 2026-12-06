@@ -1,7 +1,7 @@
-#include "engine/pack.h"
+#include "models/h3/pack.h"
 
 #include "engine/inpaint.h"
-#include "layout/layout.h"
+#include "models/h3/layout.h"
 
 #include <algorithm>
 #include <array>

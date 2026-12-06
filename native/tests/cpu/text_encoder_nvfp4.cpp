@@ -1,7 +1,7 @@
 #include "check.h"
 #include "core/math.h"
 #include "core/safetensors.h"
-#include "engine/options.h"
+#include "models/h3/options.h"
 #include "gpu/profile.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/qwen3vl/qwen3vl.h"
@@ -345,17 +345,17 @@ void test_sm120_profile_gate() {
 
   for (const std::string_view q : {"quant=text=nvfp4", "quant=text=nvfp4a8"}) {
     const std::string_view pair[1] = {q};
-    const engine::Options opts = engine::parse(pair);
+    const model::Options opts = model::parse(pair);
     for (const gpu::Facts& f : {sm86, sm89}) {
       bool threw = false;
       try {
-        (void)engine::pick_profile(f, opts);
+        (void)model::pick_profile(f, opts);
       } catch (const std::runtime_error&) {
         threw = true;
       }
       require(threw, "text=nvfp4 must be rejected on sm < 120");
     }
-    (void)engine::pick_profile(sm120, opts);
+    (void)model::pick_profile(sm120, opts);
   }
   std::printf("  [PASS] sm_120 gate rejects sm_86/sm_89 and accepts sm_120\n");
 }
@@ -364,80 +364,80 @@ void test_auto_text_encoder_selection() {
   TempDir dir("tela_test_qwen3vl_auto_select");
   const fs::path te_dir = dir.path / "text_encoders";
   fs::create_directories(te_dir);
-  const fs::path p_bf16 = te_dir / engine::k_text_bf16_file;
-  const fs::path p_i8 = te_dir / engine::k_text_int8_file;
-  const fs::path p_w4 = te_dir / engine::k_text_w4a8_file;
-  const fs::path p_fp4 = te_dir / engine::k_text_nvfp4_file;
-  const fs::path p_awq = te_dir / engine::k_text_nvfp4_awq_file;
+  const fs::path p_bf16 = te_dir / model::k_text_bf16_file;
+  const fs::path p_i8 = te_dir / model::k_text_int8_file;
+  const fs::path p_w4 = te_dir / model::k_text_w4a8_file;
+  const fs::path p_fp4 = te_dir / model::k_text_nvfp4_file;
+  const fs::path p_awq = te_dir / model::k_text_nvfp4_awq_file;
 
-  require(engine::find_default_text_encoder(dir.path, true) == engine::k_text_int8_file,
+  require(model::find_default_text_encoder(dir.path, true) == model::k_text_int8_file,
           "empty text_encoders dir falls back to int8 filename");
-  require(engine::find_default_text_encoder(dir.path, false) == engine::k_text_int8_file,
+  require(model::find_default_text_encoder(dir.path, false) == model::k_text_int8_file,
           "empty text_encoders dir falls back to int8 filename on non-Blackwell");
 
   write_probe_ckpt(p_bf16, ProbeKind::int8);
-  require(engine::find_default_text_encoder(dir.path, true) == p_bf16, "sm120 picks bf16 when only bf16 exists");
-  require(engine::find_default_text_encoder(dir.path, false) == p_bf16, "non-sm120 picks bf16 when only bf16 exists");
+  require(model::find_default_text_encoder(dir.path, true) == p_bf16, "sm120 picks bf16 when only bf16 exists");
+  require(model::find_default_text_encoder(dir.path, false) == p_bf16, "non-sm120 picks bf16 when only bf16 exists");
 
   write_probe_ckpt(p_i8, ProbeKind::int8);
-  require(engine::find_default_text_encoder(dir.path, true) == p_i8, "sm120 prefers int8 over bf16");
-  require(engine::find_default_text_encoder(dir.path, false) == p_i8, "non-sm120 prefers int8 over bf16");
+  require(model::find_default_text_encoder(dir.path, true) == p_i8, "sm120 prefers int8 over bf16");
+  require(model::find_default_text_encoder(dir.path, false) == p_i8, "non-sm120 prefers int8 over bf16");
 
   write_probe_ckpt(p_w4, ProbeKind::w4a8);
-  require(engine::find_default_text_encoder(dir.path, true) == p_w4, "sm120 prefers int4/w4a8 over int8");
-  require(engine::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 prefers int4/w4a8 over int8");
+  require(model::find_default_text_encoder(dir.path, true) == p_w4, "sm120 prefers int4/w4a8 over int8");
+  require(model::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 prefers int4/w4a8 over int8");
 
   write_probe_ckpt(p_fp4, ProbeKind::nvfp4_native);
-  require(engine::find_default_text_encoder(dir.path, true) == p_fp4, "sm120 prefers nvfp4 over int4/w4a8");
-  require(engine::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 skips nvfp4");
+  require(model::find_default_text_encoder(dir.path, true) == p_fp4, "sm120 prefers nvfp4 over int4/w4a8");
+  require(model::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 skips nvfp4");
 
   write_probe_ckpt(p_awq, ProbeKind::nvfp4_comfy);
-  require(engine::find_default_text_encoder(dir.path, true) == p_awq, "sm120 prefers nvfp4_awq over nvfp4");
-  require(engine::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 skips nvfp4_awq");
+  require(model::find_default_text_encoder(dir.path, true) == p_awq, "sm120 prefers nvfp4_awq over nvfp4");
+  require(model::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 skips nvfp4_awq");
 
   const fs::path root_tela = dir.path / "root_tela";
   const fs::path root_comfy = dir.path / "root_comfy";
   fs::create_directories(root_tela / "text_encoders");
   fs::create_directories(root_comfy / "text_encoders");
   const parse::ModelRoot roots[2] = {{root_tela, "tela"}, {root_comfy, "comfyui"}};
-  const fs::path tela_fp4 = root_tela / "text_encoders" / engine::k_text_nvfp4_file;
-  const fs::path comfy_awq = root_comfy / "text_encoders" / engine::k_text_nvfp4_awq_file;
-  const fs::path comfy_w4 = root_comfy / "text_encoders" / engine::k_text_w4a8_file;
+  const fs::path tela_fp4 = root_tela / "text_encoders" / model::k_text_nvfp4_file;
+  const fs::path comfy_awq = root_comfy / "text_encoders" / model::k_text_nvfp4_awq_file;
+  const fs::path comfy_w4 = root_comfy / "text_encoders" / model::k_text_w4a8_file;
   write_probe_ckpt(tela_fp4, ProbeKind::nvfp4_native);
   write_probe_ckpt(comfy_w4, ProbeKind::w4a8);
-  require(engine::find_default_text_encoder(roots, true) == tela_fp4, "sm120 multi-root picks nvfp4 over w4a8");
-  require(engine::find_default_text_encoder(roots, false) == comfy_w4, "non-sm120 multi-root skips nvfp4 and picks w4a8");
+  require(model::find_default_text_encoder(roots, true) == tela_fp4, "sm120 multi-root picks nvfp4 over w4a8");
+  require(model::find_default_text_encoder(roots, false) == comfy_w4, "non-sm120 multi-root skips nvfp4 and picks w4a8");
   write_probe_ckpt(comfy_awq, ProbeKind::nvfp4_comfy);
-  require(engine::find_default_text_encoder(roots, true) == comfy_awq,
+  require(model::find_default_text_encoder(roots, true) == comfy_awq,
           "sm120 multi-root prefers nvfp4_awq in comfyui over native nvfp4 in tela");
 
-  engine::Options opts{};
+  model::Options opts{};
   opts.text_encoder = p_awq;
-  require(engine::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
+  require(model::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
           "auto-detect comfy nvfp4 on sm120 defaults to nvfp4a8");
   opts.text_encoder = p_fp4;
-  require(engine::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
+  require(model::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
           "auto-detect native nvfp4 on sm120 defaults to nvfp4a8");
   bool rejected_non_sm120 = false;
   try {
-    (void)engine::resolve_text_precision(opts, false);
+    (void)model::resolve_text_precision(opts, false);
   } catch (const std::runtime_error&) {
     rejected_non_sm120 = true;
   }
   require(rejected_non_sm120, "auto-detect nvfp4 must reject non-sm120");
   opts.text_encoder = p_w4;
-  require(engine::resolve_text_precision(opts, true) == te::WeightPrecision::w4a8, "auto-detect w4a8 on sm120");
-  require(engine::resolve_text_precision(opts, false) == te::WeightPrecision::w4a8, "auto-detect w4a8 on non-sm120");
+  require(model::resolve_text_precision(opts, true) == te::WeightPrecision::w4a8, "auto-detect w4a8 on sm120");
+  require(model::resolve_text_precision(opts, false) == te::WeightPrecision::w4a8, "auto-detect w4a8 on non-sm120");
   opts.text_encoder = p_i8;
-  require(engine::resolve_text_precision(opts, true) == te::WeightPrecision::int8, "auto-detect int8 on sm120");
+  require(model::resolve_text_precision(opts, true) == te::WeightPrecision::int8, "auto-detect int8 on sm120");
 
   opts.text_precision = te::WeightPrecision::nvfp4;
   opts.has_explicit_text_precision = true;
   opts.text_encoder = p_awq;
-  require(engine::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4,
+  require(model::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4,
           "explicit text=nvfp4 W4A4 preserved");
   opts.text_precision = te::WeightPrecision::nvfp4a8;
-  require(engine::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
+  require(model::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
           "explicit text=nvfp4a8 preserved");
   std::printf("  [PASS] auto text encoder selection & precision detection (Blackwell nvfp4a8 default vs universal w4a8)\n");
 }

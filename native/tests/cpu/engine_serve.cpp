@@ -1,6 +1,6 @@
 #include "check.h"
-#include "engine/options.h"
-#include "engine/stages.h"
+#include "models/h3/options.h"
+#include "models/h3/stages.h"
 #include "serve.h"
 
 #include <atomic>
@@ -17,9 +17,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-engine::Options parse_opts(std::initializer_list<std::string_view> pairs, engine::Options base = {}) {
+model::Options parse_opts(std::initializer_list<std::string_view> pairs, model::Options base = {}) {
   std::vector<std::string_view> v(pairs);
-  return engine::parse(v, std::move(base));
+  return model::parse(v, std::move(base));
 }
 
 void expect_err(const std::function<void()>& fn, std::string_view needle, const std::string& label) {
@@ -507,31 +507,31 @@ void test_openai_router() {
 int main() {
   return check::run("engine_serve", [] {
     const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
-    const engine::Options def{};
+    const model::Options def{};
     check::require(def.pack.audio_mode == engine::AudioMode::forced, "default audio_mode must be forced");
     check::require(!def.is_preload_codecs, "default preload_codecs must be false");
 
-    const engine::Options gen = parse_opts({"audio=generate", "preload_codecs=on"});
+    const model::Options gen = parse_opts({"audio=generate", "preload_codecs=on"});
     check::require(gen.pack.audio_mode == engine::AudioMode::generate && gen.is_preload_codecs, "audio=generate + preload_codecs");
 
-    const engine::Options none = parse_opts({"audio=NONE"});
+    const model::Options none = parse_opts({"audio=NONE"});
     check::require(none.pack.audio_mode == engine::AudioMode::none, "audio=NONE case-insensitive");
 
-    const engine::Options forced = parse_opts({"audio=none", "audio=forced"});
+    const model::Options forced = parse_opts({"audio=none", "audio=forced"});
     check::require(forced.pack.audio_mode == engine::AudioMode::forced, "audio=forced overrides none");
     expect_err([] { (void)parse_opts({"audio=invalid"}); }, "audio", "bad audio mode");
 
-    const engine::Options with_preset = parse_opts({"preset=" + preset.string()});
+    const model::Options with_preset = parse_opts({"preset=" + preset.string()});
     check::require(with_preset.loras.size() == 1, "preset has 1 lora");
-    const engine::Options cleared = parse_opts({"preset=" + preset.string(), "lora=none"});
+    const model::Options cleared = parse_opts({"preset=" + preset.string(), "lora=none"});
     check::require(cleared.loras.empty(), "--lora none must clear preset loras");
-    const engine::Options cleared_then_added = parse_opts({"preset=" + preset.string(), "lora=none", "lora=custom.safetensors:0.8"});
+    const model::Options cleared_then_added = parse_opts({"preset=" + preset.string(), "lora=none", "lora=custom.safetensors:0.8"});
     check::require(cleared_then_added.loras.size() == 1 && cleared_then_added.loras[0].path == "custom.safetensors" &&
                        cleared_then_added.loras[0].strength == 0.8f,
                    "--lora none followed by --lora keeps only new lora");
 
-    const engine::Options dirty = parse_opts({"audio=none", "megapixels=0.5"}, with_preset);
-    const engine::Options reset_back = parse_opts({"reset=on", "preset=" + preset.string()}, dirty);
+    const model::Options dirty = parse_opts({"audio=none", "megapixels=0.5"}, with_preset);
+    const model::Options reset_back = parse_opts({"reset=on", "preset=" + preset.string()}, dirty);
     check::require(reset_back.pack.audio_mode == engine::AudioMode::forced && reset_back.pack.megapixels == with_preset.pack.megapixels,
                    "reset=on must clear sticky per-request options");
     expect_err([] { (void)cli::parse_http_request("POST /render HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"); },

@@ -5,6 +5,7 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "h3/engine.h"
+#include "models/h3/options.h"
 #include "output_name.h"
 
 #include <nlohmann/json.hpp>
@@ -881,7 +882,7 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
   if (auto s = r.opt_str("window_blend", "\"auto\", \"average\", \"pin[:carry]\", or \"warmup[:steps[:carry]]\"")) {
     const std::string opt = "window-blend=" + *s;
     const std::string_view view = opt;
-    try { (void)engine::parse(std::span<const std::string_view>(&view, 1)); }
+    try { (void)model::parse(std::span<const std::string_view>(&view, 1)); }
     catch (const std::exception& e) { throw BadRequest(e.what(), "window_blend"); }
     job.options.push_back("window_blend=" + *s);
   }

@@ -115,3 +115,9 @@ void save(const std::filesystem::path& path, std::span<const Item> items, std::s
           Dtype store_dtype = Dtype::f32);
 
 }
+
+namespace h3::model {
+
+int run_refmod_cli(int argc, char** argv);
+
+}

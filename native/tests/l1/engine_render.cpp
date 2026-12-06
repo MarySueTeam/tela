@@ -3,8 +3,8 @@
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
-#include "engine/options.h"
-#include "engine/stages.h"
+#include "models/h3/options.h"
+#include "models/h3/stages.h"
 #include "models/qwen3vl/qwen3vl.h"
 
 #include <cuda_bf16.h>
@@ -75,7 +75,7 @@ int main() {
     in.audio_rate = crush_clip.audio_rate, in.audio_channels = 2;
     in.seed = 1001;
 
-    engine::Options defaults;
+    model::Options defaults;
     defaults.pack.knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
     const engine::Geometry g = engine::geometry(in, defaults.pack);
     check::require(g.width == 736 && g.height == 1312 && g.frames == 73, "unexpected 0.92 MP crush geometry");

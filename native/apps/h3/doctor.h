@@ -3,12 +3,13 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/banner.h"
-#include "engine/codecopsd.h"
 #include "engine/options.h"
 #include "gpu/profile.h"
 #include "h3/engine.h"
 #include "models/common/quantize.h"
+#include "models/h3/codecopsd.h"
 #include "models/h3/config.h"
+#include "models/h3/options.h"
 #include "serve.h"
 
 #include <cuda_runtime.h>
@@ -133,15 +134,15 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
       if (fs::is_regular_file(rt.dir / folder / file, f_ec)) return true;
     return false;
   };
-  const engine::Options def{};
-  const fs::path te_found = engine::find_default_text_encoder(active_roots, r.cc == 120 || r.cc == 121);
+  const model::Options def{};
+  const fs::path te_found = model::find_default_text_encoder(active_roots, r.cc == 120 || r.cc == 121);
   std::error_code te_ec;
   r.has_text_encoder = (!te_found.parent_path().empty() && fs::is_regular_file(te_found, te_ec)) ||
                        has_in_roots("text_encoders", def.text_encoder);
   r.has_video_vae_dec = has_in_roots("vae", def.video_vae_decode);
   r.has_video_vae_enc = has_in_roots("vae", def.video_vae) || r.has_video_vae_dec;
   if (r.has_video_vae_dec) r.video_vae_dec_file = def.video_vae_decode.filename().string();
-  if (const fs::path img_vae = engine::find_default_image_vae(active_roots); !img_vae.empty())
+  if (const fs::path img_vae = model::find_default_image_vae(active_roots); !img_vae.empty())
     r.image_vae_file = img_vae.filename().string();
   r.has_audio_vae = has_in_roots("vae", def.audio_vae);
 }

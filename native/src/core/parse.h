@@ -62,6 +62,57 @@ inline std::string ascii_lower(std::string_view text) {
   return out;
 }
 
+inline std::string_view trim(std::string_view text) noexcept {
+  constexpr std::string_view k_blanks = " \t\r\n";
+  const std::size_t first = text.find_first_not_of(k_blanks);
+  return first == std::string_view::npos ? "" : text.substr(first, text.find_last_not_of(k_blanks) - first + 1);
+}
+
+inline std::vector<std::string_view> split(std::string_view text, char separator) {
+  std::vector<std::string_view> pieces;
+  for (std::size_t from = 0;;) {
+    const std::size_t at = text.find(separator, from);
+    pieces.push_back(text.substr(from, at == std::string_view::npos ? at : at - from));
+    if (at == std::string_view::npos) return pieces;
+    from = at + 1;
+  }
+}
+
+inline bool toggle(std::string_view key, std::string_view value, bool allow_true_false = true) {
+  if (value.empty() || value == "on" || value == "1" || (allow_true_false && value == "true")) return true;
+  if (value == "off" || value == "0" || (allow_true_false && value == "false")) return false;
+  fail(key, value, "on or off");
+}
+
+inline std::size_t vram_budget_bytes(std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(value);
+  if (low == "auto" || low == "0" || low == "off" || low == "none") return 0;
+  std::size_t unit = 0;
+  std::string_view num;
+  if (low.ends_with("gib")) {
+    unit = std::size_t(1) << 30;
+    num = std::string_view(low).substr(0, low.size() - 3);
+  } else if (low.ends_with("gb")) {
+    unit = std::size_t(1) << 30;
+    num = std::string_view(low).substr(0, low.size() - 2);
+  } else if (low.ends_with("mib")) {
+    unit = std::size_t(1) << 20;
+    num = std::string_view(low).substr(0, low.size() - 3);
+  } else if (low.ends_with("mb")) {
+    unit = std::size_t(1) << 20;
+    num = std::string_view(low).substr(0, low.size() - 2);
+  } else {
+    fail(key, value, "wanted auto, <MiB>mb, or <GiB>gb (e.g. 8gb, 12gb, 16gb, 7230mb)");
+  }
+  if (num.empty()) fail(key, value, "missing numeric amount before unit");
+  const double amount = number<double>(key, value, num);
+  if (amount <= 0.0) fail(key, value, "must be positive");
+  const double bytes = amount * double(unit);
+  if (!(bytes > 0.0 && bytes <= double(std::size_t(1024) << 30)))
+    fail(key, value, "budget out of range (must be <= 1024 GiB)");
+  return static_cast<std::size_t>(std::llround(bytes));
+}
+
 inline std::size_t byte_env(const char* name) {
   const std::string s = ascii_lower(os::env_var(name));
   if (s.empty()) return 0;

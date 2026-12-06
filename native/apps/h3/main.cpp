@@ -4,6 +4,7 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "h3/engine.h"
+#include "models/h3/options.h"
 #include "output_name.h"
 #include "preview.h"
 #include "serve.h"
@@ -38,13 +39,6 @@ struct Cli {
   std::uint64_t seed = 0;
   int width = 0, height = 0, frames = 0;
   engine::VideoEncodeOptions video_encode{};
-  std::vector<std::string> options;
-};
-
-struct RefModCli {
-  std::vector<engine::RefModSource> sources;
-  std::string output;
-  engine::RefModBuildConfig config;
   std::vector<std::string> options;
 };
 
@@ -291,65 +285,6 @@ QuantizeCli parse_quantize(const std::vector<std::string>& args) {
   if (q.input.empty()) usage("quantize: --in <checkpoint> is missing");
   if (q.output.empty()) usage("quantize: -o <out.safetensors> is missing");
   return q;
-}
-
-RefModCli parse_refmod_cli(const std::vector<std::string>& args) {
-  RefModCli rm;
-  for (FlagCursor cur{args, 0, true}; !cur.done();) {
-    auto [key, eq] = cur.next();
-    if (key == "ref") {
-      const cli::ParsedRef ref = cli::parse_ref_spec(cur.need(key, eq));
-      const refmod::Kind kind = ref.kind == cli::RefKind::image
-                                    ? refmod::Kind::image
-                                    : (ref.kind == cli::RefKind::video ? refmod::Kind::video : refmod::Kind::audio);
-      rm.sources.push_back({kind, ref.path, ref.mp});
-    } else if (key == "output") rm.output = cur.need(key, eq);
-    else if (key == "name") rm.config.name = cur.need(key, eq);
-    else if (key == "concept" || key == "concept-type") rm.config.concept_type = cur.need(key, eq);
-    else if (key == "description") rm.config.description = cur.need(key, eq);
-    else if (key == "mask") rm.config.mask = cur.need(key, eq);
-    else if (key == "retention") {
-      const std::string val = cur.need(key, eq);
-      if (const auto preset = refmod::parse_retention_preset(val)) rm.config.retention = *preset;
-      else {
-        rm.config.retention = parse_flag_float(key, val);
-        if (!(rm.config.retention >= 0.f && rm.config.retention <= 1.f)) usage("--retention must be in [0, 1]");
-      }
-    } else if (key == "max-seconds") {
-      rm.config.max_seconds = parse_flag_float(key, cur.need(key, eq));
-      if (!(rm.config.max_seconds > 0.0)) usage("--max-seconds must be positive");
-    } else if (key == "frames") {
-      rm.config.max_frames = parse_flag_int<int>(key, cur.need(key, eq));
-      if (rm.config.max_frames < 0) usage("--frames must be 0 or more");
-    } else if (key == "dtype") {
-      const std::string low = cli::ascii_lower(cur.need(key, eq));
-      if (low == "f32" || low == "fp32") rm.config.dtype = Dtype::f32;
-      else if (low == "f16" || low == "fp16") rm.config.dtype = Dtype::f16;
-      else if (low == "bf16") rm.config.dtype = Dtype::bf16;
-      else usage("--dtype must be one of f32 f16 bf16");
-    } else if (key == "size") {
-      int dummy_w = 0, dummy_h = 0;
-      try { cli::apply_size_spec(cur.need(key, eq), dummy_w, dummy_h, rm.options); }
-      catch (const std::exception& e) { usage(e.what()); }
-      if (dummy_w > 0 && dummy_h > 0)
-        rm.options.push_back("megapixels=" + std::to_string(double(dummy_w) * dummy_h / (1024.0 * 1024.0)));
-    } else {
-      push_engine_opt(rm.options, key, cur.opt(eq));
-    }
-  }
-  if (rm.sources.empty()) usage("refmod: at least one --ref <path> is required");
-  if (rm.output.empty()) usage("refmod: -o <name|path> is missing");
-  return rm;
-}
-
-int run_refmod(const RefModCli& rm) {
-  std::vector<std::string_view> views;
-  views.reserve(rm.options.size());
-  for (const std::string& o : rm.options) views.emplace_back(o);
-  const engine::RefModBuildSummary res = engine::build_refmod(views, rm.sources, rm.output, rm.config);
-  std::printf("saved %s (v%d, %d item%s, %d tokens, %.1f ms)\n", res.output_path.string().c_str(),
-              res.format_version, res.item_count, res.item_count == 1 ? "" : "s", res.total_tokens, res.elapsed_ms);
-  return 0;
 }
 
 std::vector<ShotSpec> load_shots_json(const std::string& spec) {
@@ -775,7 +710,7 @@ int main(int argc, char** argv) {
       else render_clips(cli);
       return 0;
     }
-    if (cmd == "refmod") return run_refmod(parse_refmod_cli(rest));
+    if (cmd == "refmod") return engine::run_refmod_cli(argc - 2, argv + 2);
     if (cmd == "serve") return cli::serve(parse_serve(rest));
     if (cmd == "doctor") return cli::doctor::run(rest);
     if (cmd == "quantize") return run_quantize(parse_quantize(rest));
