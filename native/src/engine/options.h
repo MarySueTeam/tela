@@ -55,6 +55,8 @@ struct Options {
 };
 
 void apply_env_defaults(Options& opts);
+std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view value);
+bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, bool& has_loras);
 Options parse(std::span<const std::string_view> pairs, Options base = {});
 bool is_engine_option_key(std::string_view normalized_key) noexcept;
 std::filesystem::path find_preset(std::string_view name, const std::filesystem::path& exe_dir = {});

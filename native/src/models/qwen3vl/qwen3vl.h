@@ -95,34 +95,12 @@ struct Config {
 
   static Config load(const Safetensors& st);
   static constexpr Config qwen3vl_32b() noexcept {
-    return {
-        .hidden = 5120,
-        .layers = 50,
-        .q_heads = 64,
-        .kv_heads = 8,
-        .head_dim = 128,
-        .ffn = 25600,
-        .vocab = 151936,
-        .rms_eps = 1e-6f,
-        .rope_theta = 5e6f,
-        .mrope_section = {24, 20, 20},
-        .mrope_interleaved = true,
-        .has_qkv_bias = false,
-        .has_qk_norm = true,
-        .has_final_norm = false,
-        .key_prefix = KeyPrefix::model,
-        .vision_hidden = 1152,
-        .vision_blocks = 27,
-        .vision_heads = 16,
-        .vision_head_dim = 72,
-        .vision_ffn = 4304,
-        .patch_size = 16,
-        .temporal_patch = 2,
-        .spatial_merge = 2,
-        .pos_grid = 48,
-        .deepstack_blocks = {8, 16, 24, 0},
-        .deepstack_count = 3,
-    };
+    return {.hidden = 5120, .layers = 50, .q_heads = 64, .kv_heads = 8, .head_dim = 128, .ffn = 25600,
+            .vocab = 151936, .rms_eps = 1e-6f, .rope_theta = 5e6f, .mrope_section = {24, 20, 20},
+            .mrope_interleaved = true, .has_qkv_bias = false, .has_qk_norm = true, .has_final_norm = false,
+            .key_prefix = KeyPrefix::model, .vision_hidden = 1152, .vision_blocks = 27, .vision_heads = 16,
+            .vision_head_dim = 72, .vision_ffn = 4304, .patch_size = 16, .temporal_patch = 2, .spatial_merge = 2,
+            .pos_grid = 48, .deepstack_blocks = {8, 16, 24, 0}, .deepstack_count = 3};
   }
 };
 static_assert(std::is_trivially_copyable_v<Config>);

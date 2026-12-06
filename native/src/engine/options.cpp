@@ -35,15 +35,11 @@ void set_path(std::filesystem::path& target, std::string_view key, std::string_v
   target = value;
 }
 
-struct ParseState {
-  bool has_loras = false;
-};
-
-void apply_lora(Options& opts, std::string_view key, std::string_view value, ParseState& state) {
+void apply_lora(Options& opts, std::string_view key, std::string_view value, bool& has_loras) {
   if (value == "none" || value == "off") {
     opts.loras.clear();
     opts.extra.push_back("lora=none");
-    state.has_loras = true;
+    has_loras = true;
     return;
   }
   const std::size_t sep = value.find_last_of("/\\");
@@ -58,8 +54,8 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, Par
   }
   lora::File file{.path = std::filesystem::path(path_sv), .strength = strength};
   if (tail.size() > 2) file.apply = named(key, value, lora::apply_names, tail[2]);
-  if (!state.has_loras) opts.loras.clear();
-  state.has_loras = true;
+  if (!has_loras) opts.loras.clear();
+  has_loras = true;
   opts.loras.push_back(file);
 }
 
@@ -103,26 +99,7 @@ void apply_quant(Options& opts, std::string_view value) {
   }
 }
 
-void apply_pair(Options& opts, std::string_view pair, ParseState& state);
-
-void read_preset(Options& opts, std::string_view value, ParseState& state) {
-  const std::filesystem::path resolved = find_preset(value, os::executable_dir());
-  std::ifstream file{resolved.empty() ? std::filesystem::path(value) : resolved};
-  if (!file) fail("preset", value, "cannot read the file");
-  std::string text;
-  for (int line = 1; std::getline(file, text); ++line) {
-    const std::string_view pair = trim(text);
-    if (pair.empty() || pair.front() == '#') continue;
-    try {
-      if (pair.substr(0, pair.find('=')) == "preset") fail("preset", value, "a preset cannot name a preset");
-      apply_pair(opts, pair, state);
-    } catch (const std::runtime_error& error) {
-      throw std::runtime_error(std::string(value) + ":" + std::to_string(line) + ": " + error.what());
-    }
-  }
-}
-
-void apply_pair(Options& opts, std::string_view pair, ParseState& state) {
+void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
   const std::size_t equals = pair.find('=');
   const std::string_view raw_key = pair.substr(0, equals);
   const std::string_view value = equals == std::string_view::npos ? "" : pair.substr(equals + 1);
@@ -133,55 +110,90 @@ void apply_pair(Options& opts, std::string_view pair, ParseState& state) {
     if (value.empty() || value == "on" || value == "1" || value == "true") {
       opts = Options{};
       opts.has_reset = true;
-      state = {};
+      has_loras = false;
     } else {
       fail(norm, value, "on");
     }
     return;
   }
-  if (norm == "preset") { read_preset(opts, value, state); return; }
-  if (norm == "checkpoint") { set_path(opts.checkpoint, norm, value); return; }
-  if (norm == "models") { set_path(opts.models, norm, value); opts.has_explicit_models = true; return; }
-  if (norm == "text-encoder") { set_path(opts.text_encoder, norm, value); opts.has_explicit_text_encoder = true; return; }
-  if (norm == "tokenizer") { set_path(opts.tokenizer, norm, value); return; }
-  if (norm == "act-scales") { set_path(opts.act_scales, norm, value); return; }
-  if (norm == "hessians") { set_path(opts.hessians, norm, value); return; }
-  if (norm == "capture-hessians") { set_path(opts.capture_hessians, norm, value); return; }
-  if (norm == "lora") { apply_lora(opts, norm, value, state); return; }
+  if (norm == "preset") {
+    for (const auto& [line, p] : read_preset_lines(value)) {
+      try {
+        apply_pair(opts, p, has_loras);
+      } catch (const std::runtime_error& error) {
+        throw std::runtime_error(std::string(value) + ":" + std::to_string(line) + ": " + error.what());
+      }
+    }
+    return;
+  }
+  if (apply_option(opts, norm, value, has_loras)) return;
+  if (equals == std::string_view::npos) opts.extra.push_back(std::move(norm));
+  else opts.extra.push_back(norm + "=" + std::string(value));
+}
+
+}
+
+std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view value) {
+  const std::filesystem::path resolved = find_preset(value, os::executable_dir());
+  std::ifstream file{resolved.empty() ? std::filesystem::path(value) : resolved};
+  if (!file) fail("preset", value, "cannot read the file");
+  std::vector<std::pair<int, std::string>> out;
+  std::string text;
+  for (int line = 1; std::getline(file, text); ++line) {
+    const std::string_view pair = trim(text);
+    if (pair.empty() || pair.front() == '#') continue;
+    if (pair.substr(0, pair.find('=')) == "preset") {
+      throw std::runtime_error(std::string(value) + ":" + std::to_string(line) + ": preset=" + std::string(value) +
+                               ": a preset cannot name a preset");
+    }
+    out.emplace_back(line, std::string(pair));
+  }
+  return out;
+}
+
+bool apply_option(Options& opts, std::string_view norm, std::string_view value, bool& has_loras) {
+  if (norm == "checkpoint") { set_path(opts.checkpoint, norm, value); return true; }
+  if (norm == "models") { set_path(opts.models, norm, value); opts.has_explicit_models = true; return true; }
+  if (norm == "text-encoder") { set_path(opts.text_encoder, norm, value); opts.has_explicit_text_encoder = true; return true; }
+  if (norm == "tokenizer") { set_path(opts.tokenizer, norm, value); return true; }
+  if (norm == "act-scales") { set_path(opts.act_scales, norm, value); return true; }
+  if (norm == "hessians") { set_path(opts.hessians, norm, value); return true; }
+  if (norm == "capture-hessians") { set_path(opts.capture_hessians, norm, value); return true; }
+  if (norm == "lora") { apply_lora(opts, norm, value, has_loras); return true; }
   if (norm == "format") {
     const std::string low = ascii_lower(value);
     if (low == "int4") opts.quantize_format = linear::Format::int4;
     else if (low == "nvfp4") opts.quantize_format = linear::Format::nvfp4;
     else fail(norm, value, "must be one of int4 nvfp4");
-    return;
+    return true;
   }
   if (norm == "hadamard") {
     const std::string low = ascii_lower(value);
     if (low.empty() || low == "16" || low == "on" || low == "1" || low == "true") opts.is_nvfp4_hadamard = true;
     else if (low == "none" || low == "off" || low == "0" || low == "false") opts.is_nvfp4_hadamard = false;
     else fail(norm, value, "must be one of 16 none on off");
-    return;
+    return true;
   }
   if (norm == "device") {
     opts.device = number<int>(norm, value, value);
     if (opts.device < 0) fail(norm, value, "must be 0 or more");
-    return;
+    return true;
   }
-  if (norm == "encode-cache") { opts.is_cache = toggle(norm, value, false); return; }
+  if (norm == "encode-cache") { opts.is_cache = toggle(norm, value, false); return true; }
   if (norm == "preload-codecs") {
     opts.is_preload_codecs = toggle(norm, value);
     opts.has_explicit_preload_codecs = true;
-    return;
+    return true;
   }
   if (norm == "vram-budget") {
     opts.vram_budget_bytes = vram_budget_bytes(norm, value);
     opts.has_explicit_vram_budget = true;
-    return;
+    return true;
   }
   if (norm == "gpu-limit") {
     opts.gpu_limit = parse::gpu_limit(norm, value);
     opts.has_explicit_gpu_limit = true;
-    return;
+    return true;
   }
   if (norm == "preview") {
     const std::string mode = ascii_lower(value);
@@ -189,39 +201,35 @@ void apply_pair(Options& opts, std::string_view pair, ParseState& state) {
     else if (mode.empty() || mode == "on" || mode == "1" || mode == "true") opts.preview = PreviewMode::on;
     else if (mode == "off" || mode == "0" || mode == "false") opts.preview = PreviewMode::off;
     else fail(norm, value, "wanted auto, on, or off");
-    return;
+    return true;
   }
-  if (norm == "residency") { opts.overrides.residency = named(norm, value, gpu::residency_names); return; }
+  if (norm == "residency") { opts.overrides.residency = named(norm, value, gpu::residency_names); return true; }
   if (norm == "cfg") {
     const float cfg = number<float>(norm, value, value);
     if (cfg < 0.f) fail(norm, value, "must be 0 or more");
     opts.cfg_scale = cfg;
     opts.has_explicit_cfg = true;
-    return;
+    return true;
   }
-  if (norm == "prompt-neg") { opts.prompt_neg = std::string(value); return; }
-  if (norm == "quant") { apply_quant(opts, value); return; }
+  if (norm == "prompt-neg") { opts.prompt_neg = std::string(value); return true; }
+  if (norm == "quant") { apply_quant(opts, value); return true; }
   if (norm == "sampler") {
     if (value.empty()) fail(norm, value, "is empty");
     opts.sampler_name = ascii_lower(value);
     opts.has_explicit_sampler = true;
-    return;
+    return true;
   }
   if (norm == "steps") {
     opts.steps = number<int>(norm, value, value);
     if (opts.steps < 1) fail(norm, value, "must be 1 or more");
-    return;
+    return true;
   }
   if (norm == "megapixels") {
     opts.megapixels = positive<double>(norm, value, value);
     opts.has_explicit_megapixels = true;
-    return;
+    return true;
   }
-
-  if (equals == std::string_view::npos) opts.extra.push_back(std::move(norm));
-  else opts.extra.push_back(norm + "=" + std::string(value));
-}
-
+  return false;
 }
 
 bool is_engine_option_key(std::string_view normalized_key) noexcept {
@@ -270,8 +278,8 @@ void apply_env_defaults(Options& opts) {
 }
 
 Options parse(std::span<const std::string_view> pairs, Options base) {
-  ParseState state;
-  for (const std::string_view pair : pairs) apply_pair(base, pair, state);
+  bool has_loras = false;
+  for (const std::string_view pair : pairs) apply_pair(base, pair, has_loras);
   return base;
 }
 

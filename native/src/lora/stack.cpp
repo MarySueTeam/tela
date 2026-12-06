@@ -19,8 +19,7 @@ struct SuffixPair {
   std::string_view down, up;
 };
 constexpr SuffixPair suffix_pairs[] = {{".lora_A.weight", ".lora_B.weight"}, {".lora_down.weight", ".lora_up.weight"}};
-constexpr std::string_view alpha_suffix = ".alpha", model_prefix = "model.", dm_prefix = "diffusion_model.",
-                           transformer_prefix = "transformer.", kohya_prefix = "lora_unet_";
+constexpr std::string_view alpha_suffix = ".alpha", dm_prefix = "diffusion_model.", kohya_prefix = "lora_unet_";
 
 std::string shape_text(const TensorView& v) {
   std::string s = "[";
@@ -49,13 +48,6 @@ std::optional<float> metadata_alpha(const Safetensors& map, const std::filesyste
 
 bool is_factor_dtype(Dtype d) { return d == Dtype::bf16 || d == Dtype::f16 || d == Dtype::f32; }
 
-std::string_view strip_known_prefixes(std::string_view sv) {
-  if (sv.starts_with(model_prefix)) sv.remove_prefix(model_prefix.size());
-  if (sv.starts_with(dm_prefix)) sv.remove_prefix(dm_prefix.size());
-  if (sv.starts_with(transformer_prefix)) sv.remove_prefix(transformer_prefix.size());
-  return sv;
-}
-
 std::string kohya_key(std::string_view key) {
   const std::string_view bare = key.starts_with(dm_prefix) ? key.substr(dm_prefix.size()) : key;
   std::string out(kohya_prefix);
@@ -67,7 +59,7 @@ std::string kohya_key(std::string_view key) {
 bool is_overlay_tensor(std::string_view name, const KeyPolicy& policy,
                        const std::unordered_map<std::string, const Linear*>& by_key) {
   if (policy.is_overlay && policy.is_overlay(name)) return true;
-  const std::string_view bare = strip_known_prefixes(name);
+  const std::string_view bare = strip_prefixes(name);
   for (std::string_view sfx : {".weight", ".weight_scale", ".comfy_quant"}) {
     if (!bare.ends_with(sfx)) continue;
     const std::string stem(bare.substr(0, bare.size() - sfx.size()));
@@ -214,7 +206,7 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
                                  "' is not <key>.lora_A/.lora_B.weight, <key>.lora_down/.lora_up.weight or <key>.alpha");
       }
       const std::string_view raw_key = sv.substr(0, sv.size() - suffix.size());
-      const std::string_view canonical = strip_known_prefixes(raw_key);
+      const std::string_view canonical = strip_prefixes(raw_key);
       const Linear* target = find_linear(by_key, canonical);
       int row_offset = 0;
       bool swap_up_halves = false;

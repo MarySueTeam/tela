@@ -28,7 +28,7 @@ std::string short_gpu_name(int device) {
   return parse::clean_gpu_name(props.name);
 }
 
-bool device_has_fp4(int device) noexcept {
+bool has_fp4_device(int device) noexcept {
   cudaDeviceProp prop{};
   return cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
          (prop.major * 10 + prop.minor == 120 || prop.major * 10 + prop.minor == 121);
@@ -74,7 +74,7 @@ fs::path resolve_checkpoint(const Options& opts, const Family* prefer_family) {
   if (!opts.checkpoint.empty()) {
     return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint");
   }
-  const bool fp4 = device_has_fp4(opts.device);
+  const bool fp4 = has_fp4_device(opts.device);
   if (prefer_family && prefer_family->find_default_ckpt) {
     if (const fs::path p = prefer_family->find_default_ckpt(roots, fp4); !p.empty()) return p;
   }
@@ -91,10 +91,44 @@ void recreate_stream_on_device(h3_engine& e, int to_device) {
     (void)cudaStreamDestroy(e.stream);
     e.stream = nullptr;
   }
-  require_free_vram(to_device);
   verify_device_select(cudaSetDevice(to_device), to_device, "cudaSetDevice", __FILE__, __LINE__);
   e.gpu_name = short_gpu_name(to_device);
   CUDA_CHECK(cudaStreamCreate(&e.stream));
+}
+
+void teardown_pipeline(Pipeline* pipe, cudaStream_t stream) noexcept {
+  if (!pipe || !stream) return;
+  try {
+    pipe->free_vram(stream);
+    gpu::sync_setup(stream);
+  } catch (...) {}
+}
+
+void commit_engine_state(h3_engine& e, const Family* fam, std::unique_ptr<Pipeline> pipe, Options next,
+                         const gpu::Profile& profile) {
+  if (pipe) e.pipeline = std::move(pipe);
+  e.family = fam;
+  e.options = std::move(next);
+  e.profile = profile;
+  e.last_meta = e.pipeline->meta();
+  const ModelSpec ms = e.pipeline->spec();
+  e.last_spec = {ms.default_fps, ms.latent_channels, 0, 0, 0, ms.family ? ms.family : ""};
+  e.is_ready = true;
+}
+
+void rethrow_if_extra_invalid(const Options& next) {
+  if (next.extra.empty() || families().empty()) return;
+  std::exception_ptr first_err;
+  for (const Family& f : families()) {
+    if (!f.validate) return;
+    try {
+      f.validate(next);
+      return;
+    } catch (...) {
+      if (!first_err) first_err = std::current_exception();
+    }
+  }
+  if (first_err) std::rethrow_exception(first_err);
 }
 
 void populate_outputs(const RenderResult& r, h3_outputs& out) noexcept {
@@ -117,15 +151,6 @@ void populate_outputs(const RenderResult& r, h3_outputs& out) noexcept {
   out.step_ms = r.step_ms.empty() ? nullptr : r.step_ms.data();
   out.steps = int(r.step_ms.size());
   out.peak_bytes = r.peak_bytes;
-}
-
-void set_baseline_spec(h3_engine& e) {
-  if (!e.pipeline) {
-    e.last_spec = {};
-    return;
-  }
-  const ModelSpec ms = e.pipeline->spec();
-  e.last_spec = {ms.default_fps, ms.latent_channels, 0, 0, 0, ms.family ? ms.family : ""};
 }
 
 }
@@ -176,79 +201,26 @@ h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* 
   auto e = std::make_unique<h3_engine>();
   e->progress_fn = fn;
   e->progress_ctx = ctx;
-
-  Options next = parse_with_auto_preset(options, count, {}, true);
-  try {
-    next.checkpoint = resolve_checkpoint(next, nullptr);
-    check_file(next.checkpoint, "checkpoint");
-  } catch (...) {
-    if (!next.extra.empty() && !families().empty()) {
-      std::exception_ptr first_err;
-      bool any_valid = false;
-      for (const Family& f : families()) {
-        if (!f.validate) {
-          any_valid = true;
-          break;
-        }
-        try {
-          f.validate(next);
-          any_valid = true;
-          break;
-        } catch (...) {
-          if (!first_err) first_err = std::current_exception();
-        }
-      }
-      if (!any_valid && first_err) std::rethrow_exception(first_err);
-    }
-    throw;
-  }
-
-  const Family* target = probe_family_path(next.checkpoint);
-  if (!target)
-    throw std::runtime_error(next.checkpoint.string() + ": unrecognized model checkpoint (no registered family matched)");
-  if (target->validate) target->validate(next);
-
-  require_free_vram(next.device);
-  verify_device_select(cudaSetDevice(next.device), next.device, "cudaSetDevice", __FILE__, __LINE__);
-  e->options.device = next.device;
-  e->gpu_name = short_gpu_name(next.device);
-  const gpu::Profile profile = pick_profile(gpu::read(next.device), next);
-  CUDA_CHECK(cudaStreamCreate(&e->stream));
-
-  auto pipe = target->create();
-  try {
-    pipe->configure(next, profile, e->stream, fn, ctx);
-  } catch (...) {
-    if (e->stream) {
-      try {
-        pipe->free_vram(e->stream);
-        gpu::sync_setup(e->stream);
-      } catch (...) {}
-    }
-    throw;
-  }
-
-  e->family = target;
-  e->pipeline = std::move(pipe);
-  e->options = std::move(next);
-  e->profile = profile;
-  e->last_meta = e->pipeline->meta();
-  set_baseline_spec(*e);
-  e->is_ready = true;
+  set(*e, options, count);
   return e.release();
 }
 
 void set(h3_engine& e, const char* const* options, int count) {
   Options next = parse_with_auto_preset(options, count, e.options, true);
-  next.checkpoint = resolve_checkpoint(next, e.family);
-  check_file(next.checkpoint, "checkpoint");
+  try {
+    next.checkpoint = resolve_checkpoint(next, e.family);
+    check_file(next.checkpoint, "checkpoint");
+  } catch (...) {
+    if (!e.family) rethrow_if_extra_invalid(next);
+    throw;
+  }
 
   const Family* target = probe_family_path(next.checkpoint);
   if (!target)
     throw std::runtime_error(next.checkpoint.string() + ": unrecognized model checkpoint (no registered family matched)");
   if (target->validate) target->validate(next);
 
-  const bool device_changed = (next.device != e.options.device);
+  const bool device_changed = !e.stream || (next.device != e.options.device);
   if (device_changed) require_free_vram(next.device);
   verify_device_select(cudaSetDevice(next.device), next.device, "cudaSetDevice", __FILE__, __LINE__);
   const gpu::Profile profile = pick_profile(gpu::read(next.device), next);
@@ -258,10 +230,7 @@ void set(h3_engine& e, const char* const* options, int count) {
   if (same_family && e.pipeline) {
     if (device_changed) {
       verify_device_select(cudaSetDevice(e.options.device), e.options.device, "cudaSetDevice", __FILE__, __LINE__);
-      if (e.stream) {
-        e.pipeline->free_vram(e.stream);
-        gpu::sync_setup(e.stream);
-      }
+      teardown_pipeline(e.pipeline.get(), e.stream);
       recreate_stream_on_device(e, next.device);
       e.options.device = next.device;
     }
@@ -271,20 +240,13 @@ void set(h3_engine& e, const char* const* options, int count) {
       if (device_changed) e.is_ready = false;
       throw;
     }
-    e.options = std::move(next);
-    e.profile = profile;
-    e.last_meta = e.pipeline->meta();
-    set_baseline_spec(e);
-    e.is_ready = true;
+    commit_engine_state(e, target, nullptr, std::move(next), profile);
     return;
   }
 
   if (e.pipeline) {
     verify_device_select(cudaSetDevice(e.options.device), e.options.device, "cudaSetDevice", __FILE__, __LINE__);
-    if (e.stream) {
-      e.pipeline->free_vram(e.stream);
-      gpu::sync_setup(e.stream);
-    }
+    teardown_pipeline(e.pipeline.get(), e.stream);
     e.pipeline.reset();
     e.family = nullptr;
     e.last_result = {};
@@ -293,7 +255,7 @@ void set(h3_engine& e, const char* const* options, int count) {
     e.is_ready = false;
   }
 
-  if (device_changed || !e.stream) {
+  if (device_changed) {
     recreate_stream_on_device(e, next.device);
     e.options.device = next.device;
   } else {
@@ -304,26 +266,13 @@ void set(h3_engine& e, const char* const* options, int count) {
   try {
     next_pipe->configure(next, profile, e.stream, e.progress_fn, e.progress_ctx);
   } catch (...) {
-    if (e.stream) {
-      try {
-        next_pipe->free_vram(e.stream);
-        gpu::sync_setup(e.stream);
-      } catch (...) {}
-    }
-    next_pipe.reset();
+    teardown_pipeline(next_pipe.get(), e.stream);
     e.pipeline.reset();
     e.family = nullptr;
     e.is_ready = false;
     throw;
   }
-
-  e.pipeline = std::move(next_pipe);
-  e.family = target;
-  e.options = std::move(next);
-  e.profile = profile;
-  e.last_meta = e.pipeline->meta();
-  set_baseline_spec(e);
-  e.is_ready = true;
+  commit_engine_state(e, target, std::move(next_pipe), std::move(next), profile);
 }
 
 void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {

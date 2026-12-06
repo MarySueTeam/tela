@@ -79,17 +79,6 @@ inline bool is_dir_writable(const std::filesystem::path& dir) {
   return false;
 }
 
-inline std::string checkpoint_tag(std::string_view filename) {
-  const std::string low = parse::ascii_lower(filename);
-  if (low.find("nvfp4") != std::string::npos || low.find("fp4") != std::string::npos) return "NVFP4";
-  if (low.find("w4a4") != std::string::npos) return "W4A4";
-  if (low.find("w4a8") != std::string::npos) return "W4A8";
-  if (low.find("int4") != std::string::npos) return "INT4";
-  if (low.find("int8") != std::string::npos) return "INT8";
-  if (low.find("fp8") != std::string::npos) return "FP8";
-  return "BF16";
-}
-
 inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> active_roots) {
   namespace fs = std::filesystem;
   if (active_roots.empty()) return;
@@ -108,7 +97,7 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
         r.checkpoints.push_back({
             name,
             probed->spec.family ? std::string(probed->spec.family) : std::string(probed->family->name),
-            checkpoint_tag(name),
+            checkpoint_format_label(name),
             probed->total_bytes,
             rt.source ? rt.source : "",
             {},

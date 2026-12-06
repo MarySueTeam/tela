@@ -34,6 +34,82 @@ __global__ void scatter_rows(float* h, const __nv_bfloat16* features, const std:
   }
 }
 
+template <int Warps>
+__device__ __forceinline__ float block_reduce_sum(float val, float* warp_red, int warp, int lane) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) val += __shfl_xor_sync(0xffffffffu, val, off);
+  if (lane == 0) warp_red[warp] = val;
+  __syncthreads();
+  float tot = 0.0f;
+#pragma unroll
+  for (int w = 0; w < Warps; ++w) tot += warp_red[w];
+  return tot;
+}
+
+template <int Warps>
+__device__ __forceinline__ float block_reduce_max(float val, float* warp_red, int warp, int lane) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, off));
+  if (lane == 0) warp_red[warp] = val;
+  __syncthreads();
+#pragma unroll
+  for (int w = 0; w < Warps; ++w) val = fmaxf(val, warp_red[w]);
+  return val;
+}
+
+template <bool Stream>
+__device__ __forceinline__ float load16_ss(const float* src, std::uint64_t pf, float (&v)[16]) {
+  float ss = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float4 f;
+    if constexpr (Stream) {
+      const uint4 raw = l2::ld_stream<l2::Evict::first>(src + i * 4, pf);
+      f = *reinterpret_cast<const float4*>(&raw);
+    } else {
+      f = *reinterpret_cast<const float4*>(src + i * 4);
+    }
+    v[4 * i + 0] = f.x, v[4 * i + 1] = f.y, v[4 * i + 2] = f.z, v[4 * i + 3] = f.w;
+    ss = fmaf(f.x, f.x, fmaf(f.y, f.y, fmaf(f.z, f.z, fmaf(f.w, f.w, ss))));
+  }
+  return ss;
+}
+
+__device__ __forceinline__ void rms_scale16_bf16(const float (&v)[16], const __nv_bfloat16* weight, float inv,
+                                                 std::uint64_t pl, uint4& o0, uint4& o1) {
+  const uint4 w0 = l2::ld_cached<l2::Evict::last>(weight, pl);
+  const uint4 w1 = l2::ld_cached<l2::Evict::last>(weight + 8, pl);
+  const auto *wp0 = reinterpret_cast<const __nv_bfloat162*>(&w0), *wp1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
+  auto *op0 = reinterpret_cast<__nv_bfloat162*>(&o0), *op1 = reinterpret_cast<__nv_bfloat162*>(&o1);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f0 = __bfloat1622float2(wp0[i]), f1 = __bfloat1622float2(wp1[i]);
+    op0[i] = __floats2bfloat162_rn(v[2 * i] * inv * f0.x, v[2 * i + 1] * inv * f0.y);
+    op1[i] = __floats2bfloat162_rn(v[8 + 2 * i] * inv * f1.x, v[8 + 2 * i + 1] * inv * f1.y);
+  }
+}
+
+__device__ __forceinline__ void rms_scale16_rot(float (&v)[16], const __nv_bfloat16* weight, float inv,
+                                                std::uint64_t pl, float* smem_rot, int t, unsigned half_mask) {
+  uint4 o0, o1;
+  rms_scale16_bf16(v, weight, inv, pl, o0, o1);
+  const auto *op0 = reinterpret_cast<const __nv_bfloat162*>(&o0), *op1 = reinterpret_cast<const __nv_bfloat162*>(&o1);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 n0 = __bfloat1622float2(op0[i]), n1 = __bfloat1622float2(op1[i]);
+    v[2 * i] = n0.x, v[2 * i + 1] = n0.y, v[8 + 2 * i] = n1.x, v[8 + 2 * i + 1] = n1.y;
+  }
+  linear::rotate_group16(v, smem_rot, t, half_mask);
+}
+
+__device__ __forceinline__ void quant16_store(const float (&v)[16], float inv_s, std::int8_t* dst, std::uint64_t pf) {
+  std::int8_t out[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j)
+    out[j] = static_cast<std::int8_t>(fminf(127.0f, fmaxf(-127.0f, rintf(v[j] * inv_s))));
+  l2::st16<l2::Evict::first>(dst, *reinterpret_cast<const uint4*>(out), pf);
+}
+
 // Hidden/512 warps = Hidden/256 half-warps; single pass over FP32 h, 0 register spills.
 template <int Hidden>
 __global__ void __launch_bounds__(Hidden / 16, 4)
@@ -44,75 +120,23 @@ rms_norm_quantize_int8_kernel(const float* __restrict__ x, const __nv_bfloat16* 
   __shared__ float warp_red[k_warps];
   __shared__ float scratch[k_hw * linear::k_convrot_group16_smem_stride];
 
-  const int row = int(blockIdx.x);
-  const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-  const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
+  const int row = int(blockIdx.x), tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub, col = hw * 256 + 16 * t;
   const unsigned half_mask = (sub == 0) ? 0x0000ffffu : 0xffff0000u;
-  const int col = hw * 256 + 16 * t;
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
-  const std::uint64_t pl = l2::policy<l2::Evict::last>();
+  const std::uint64_t pf = l2::policy<l2::Evict::first>(), pl = l2::policy<l2::Evict::last>();
 
-  const float* row_in = x + std::size_t(row) * Hidden + col;
   float v[16];
-  float ss = 0.0f;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const uint4 raw = l2::ld_stream<l2::Evict::first>(row_in + i * 4, pf);
-    const float4 f = *reinterpret_cast<const float4*>(&raw);
-    v[4 * i + 0] = f.x;
-    v[4 * i + 1] = f.y;
-    v[4 * i + 2] = f.z;
-    v[4 * i + 3] = f.w;
-    ss = fmaf(f.x, f.x, ss);
-    ss = fmaf(f.y, f.y, ss);
-    ss = fmaf(f.z, f.z, ss);
-    ss = fmaf(f.w, f.w, ss);
-  }
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-  if (lane == 0) warp_red[warp] = ss;
-  __syncthreads();
-  float tot = 0.0f;
-#pragma unroll
-  for (int w = 0; w < k_warps; ++w) tot += warp_red[w];
+  const float tot = block_reduce_sum<k_warps>(load16_ss<true>(x + std::size_t(row) * Hidden + col, pf, v),
+                                              warp_red, warp, lane);
   const float inv = rsqrtf(tot * (1.0f / float(Hidden)) + eps);
-
-  const uint4 w0 = l2::ld_cached<l2::Evict::last>(weight + col, pl);
-  const uint4 w1 = l2::ld_cached<l2::Evict::last>(weight + col + 8, pl);
-  const auto* wp0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
-  const auto* wp1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const float2 f0 = __bfloat1622float2(wp0[i]);
-    const float2 f1 = __bfloat1622float2(wp1[i]);
-    const float2 n0 = __bfloat1622float2(__floats2bfloat162_rn(v[2 * i] * inv * f0.x, v[2 * i + 1] * inv * f0.y));
-    const float2 n1 =
-        __bfloat1622float2(__floats2bfloat162_rn(v[8 + 2 * i] * inv * f1.x, v[8 + 2 * i + 1] * inv * f1.y));
-    v[2 * i] = n0.x;
-    v[2 * i + 1] = n0.y;
-    v[8 + 2 * i] = n1.x;
-    v[8 + 2 * i + 1] = n1.y;
-  }
-
-  linear::rotate_group16(v, scratch + hw * linear::k_convrot_group16_smem_stride, t, half_mask);
+  rms_scale16_rot(v, weight + col, inv, pl, scratch + hw * linear::k_convrot_group16_smem_stride, t, half_mask);
 
   float peak = 0.0f;
 #pragma unroll
   for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[j]));
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, off));
-  if (lane == 0) warp_red[warp] = peak;
-  __syncthreads();
-#pragma unroll
-  for (int w = 0; w < k_warps; ++w) peak = fmaxf(peak, warp_red[w]);
-  const float top = fmaxf(peak, 1e-30f), inv_s = 127.0f / top;
+  const float top = fmaxf(block_reduce_max<k_warps>(peak, warp_red, warp, lane), 1e-30f);
   if (tid == 0) scale[row] = top / 127.0f;
-
-  std::int8_t out[16];
-#pragma unroll
-  for (int j = 0; j < 16; ++j)
-    out[j] = static_cast<std::int8_t>(fminf(127.0f, fmaxf(-127.0f, rintf(v[j] * inv_s))));
-  l2::st16<l2::Evict::first>(codes + std::size_t(row) * Hidden + col, *reinterpret_cast<const uint4*>(out), pf);
+  quant16_store(v, 127.0f / top, codes + std::size_t(row) * Hidden + col, pf);
 }
 
 // 8 warps = 16 half-warps generic fallback for any hidden % 256 == 0, 17.5 KB SMEM, 0 spills.
@@ -123,91 +147,41 @@ rms_norm_quantize_int8_generic_kernel(const float* __restrict__ x, const __nv_bf
   __shared__ float warp_red[k_warps];
   __shared__ float scratch[k_hw * linear::k_convrot_group16_smem_stride];
 
-  const int row = int(blockIdx.x);
-  const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-  const int sub = lane >> 4, t = lane & 15, local_hw = warp * 2 + sub;
+  const int row = int(blockIdx.x), tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const int sub = lane >> 4, t = lane & 15, local_hw = warp * 2 + sub, num_hw = hidden >> 8;
   const unsigned half_mask = (sub == 0) ? 0x0000ffffu : 0xffff0000u;
-  const int num_hw = hidden >> 8;
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
-  const std::uint64_t pl = l2::policy<l2::Evict::last>();
+  const std::uint64_t pf = l2::policy<l2::Evict::first>(), pl = l2::policy<l2::Evict::last>();
   const float* row_base = x + std::size_t(row) * hidden;
 
   float ss = 0.0f;
   for (int c = tid * 4; c < hidden; c += k_block_threads * 4) {
     const float4 f = *reinterpret_cast<const float4*>(row_base + c);
-    ss = fmaf(f.x, f.x, ss);
-    ss = fmaf(f.y, f.y, ss);
-    ss = fmaf(f.z, f.z, ss);
-    ss = fmaf(f.w, f.w, ss);
+    ss = fmaf(f.x, f.x, fmaf(f.y, f.y, fmaf(f.z, f.z, fmaf(f.w, f.w, ss))));
   }
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-  if (lane == 0) warp_red[warp] = ss;
-  __syncthreads();
-  float tot = 0.0f;
-#pragma unroll
-  for (int w = 0; w < k_warps; ++w) tot += warp_red[w];
-  const float inv = rsqrtf(tot * (1.0f / float(hidden)) + eps);
-
-  auto load_norm_rot = [&](int col, float (&v)[16]) {
-    const float* row_in = row_base + col;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float4 f = *reinterpret_cast<const float4*>(row_in + i * 4);
-      v[4 * i + 0] = f.x;
-      v[4 * i + 1] = f.y;
-      v[4 * i + 2] = f.z;
-      v[4 * i + 3] = f.w;
-    }
-    const uint4 w0 = l2::ld_cached<l2::Evict::last>(weight + col, pl);
-    const uint4 w1 = l2::ld_cached<l2::Evict::last>(weight + col + 8, pl);
-    const auto* wp0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
-    const auto* wp1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float2 f0 = __bfloat1622float2(wp0[i]);
-      const float2 f1 = __bfloat1622float2(wp1[i]);
-      const float2 n0 = __bfloat1622float2(__floats2bfloat162_rn(v[2 * i] * inv * f0.x, v[2 * i + 1] * inv * f0.y));
-      const float2 n1 =
-          __bfloat1622float2(__floats2bfloat162_rn(v[8 + 2 * i] * inv * f1.x, v[8 + 2 * i + 1] * inv * f1.y));
-      v[2 * i] = n0.x;
-      v[2 * i + 1] = n0.y;
-      v[8 + 2 * i] = n1.x;
-      v[8 + 2 * i + 1] = n1.y;
-    }
-    linear::rotate_group16(v, scratch + local_hw * linear::k_convrot_group16_smem_stride, t, half_mask);
-  };
+  const float inv = rsqrtf(block_reduce_sum<k_warps>(ss, warp_red, warp, lane) * (1.0f / float(hidden)) + eps);
+  float* smem_rot = scratch + local_hw * linear::k_convrot_group16_smem_stride;
 
   float peak = 0.0f;
   for (int base_hw = 0; base_hw < num_hw; base_hw += k_hw) {
-    const int hw = base_hw + local_hw;
-    if (hw < num_hw) {
+    if (const int hw = base_hw + local_hw; hw < num_hw) {
+      const int col = hw * 256 + 16 * t;
       float v[16];
-      load_norm_rot(hw * 256 + 16 * t, v);
+      (void)load16_ss<false>(row_base + col, pf, v);
+      rms_scale16_rot(v, weight + col, inv, pl, smem_rot, t, half_mask);
 #pragma unroll
       for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[j]));
     }
   }
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, off));
-  if (lane == 0) warp_red[warp] = peak;
-  __syncthreads();
-#pragma unroll
-  for (int w = 0; w < k_warps; ++w) peak = fmaxf(peak, warp_red[w]);
-  const float top = fmaxf(peak, 1e-30f), inv_s = 127.0f / top;
+  const float top = fmaxf(block_reduce_max<k_warps>(peak, warp_red, warp, lane), 1e-30f), inv_s = 127.0f / top;
   if (tid == 0) scale[row] = top / 127.0f;
 
   for (int base_hw = 0; base_hw < num_hw; base_hw += k_hw) {
-    const int hw = base_hw + local_hw;
-    if (hw < num_hw) {
+    if (const int hw = base_hw + local_hw; hw < num_hw) {
       const int col = hw * 256 + 16 * t;
       float v[16];
-      load_norm_rot(col, v);
-      std::int8_t out[16];
-#pragma unroll
-      for (int j = 0; j < 16; ++j)
-        out[j] = static_cast<std::int8_t>(fminf(127.0f, fmaxf(-127.0f, rintf(v[j] * inv_s))));
-      l2::st16<l2::Evict::first>(codes + std::size_t(row) * hidden + col, *reinterpret_cast<const uint4*>(out), pf);
+      (void)load16_ss<false>(row_base + col, pf, v);
+      rms_scale16_rot(v, weight + col, inv, pl, smem_rot, t, half_mask);
+      quant16_store(v, inv_s, codes + std::size_t(row) * hidden + col, pf);
     }
   }
 }
@@ -221,51 +195,14 @@ rms_norm_f32_to_bf16_kernel(const float* __restrict__ x, const __nv_bfloat16* __
   constexpr int k_warps = Hidden / 512;
   __shared__ float warp_red[k_warps];
 
-  const int row = int(blockIdx.x);
-  const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-  const int col = tid * 16;
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
-  const std::uint64_t pl = l2::policy<l2::Evict::last>();
+  const int row = int(blockIdx.x), tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31, col = tid * 16;
+  const std::uint64_t pf = l2::policy<l2::Evict::first>(), pl = l2::policy<l2::Evict::last>();
 
-  const float* row_in = x + std::size_t(row) * Hidden + col;
   float v[16];
-  float ss = 0.0f;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const uint4 raw = l2::ld_stream<l2::Evict::first>(row_in + i * 4, pf);
-    const float4 f = *reinterpret_cast<const float4*>(&raw);
-    v[4 * i + 0] = f.x;
-    v[4 * i + 1] = f.y;
-    v[4 * i + 2] = f.z;
-    v[4 * i + 3] = f.w;
-    ss = fmaf(f.x, f.x, ss);
-    ss = fmaf(f.y, f.y, ss);
-    ss = fmaf(f.z, f.z, ss);
-    ss = fmaf(f.w, f.w, ss);
-  }
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-  if (lane == 0) warp_red[warp] = ss;
-  __syncthreads();
-  float tot = 0.0f;
-#pragma unroll
-  for (int w = 0; w < k_warps; ++w) tot += warp_red[w];
-  const float inv = rsqrtf(tot * (1.0f / float(Hidden)) + eps);
-
-  const uint4 w0 = l2::ld_cached<l2::Evict::last>(weight + col, pl);
-  const uint4 w1 = l2::ld_cached<l2::Evict::last>(weight + col + 8, pl);
-  const auto* wp0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
-  const auto* wp1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
+  const float tot = block_reduce_sum<k_warps>(load16_ss<true>(x + std::size_t(row) * Hidden + col, pf, v),
+                                              warp_red, warp, lane);
   uint4 o0, o1;
-  auto* op0 = reinterpret_cast<__nv_bfloat162*>(&o0);
-  auto* op1 = reinterpret_cast<__nv_bfloat162*>(&o1);
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const float2 f0 = __bfloat1622float2(wp0[i]);
-    const float2 f1 = __bfloat1622float2(wp1[i]);
-    op0[i] = __floats2bfloat162_rn(v[2 * i] * inv * f0.x, v[2 * i + 1] * inv * f0.y);
-    op1[i] = __floats2bfloat162_rn(v[8 + 2 * i] * inv * f1.x, v[8 + 2 * i + 1] * inv * f1.y);
-  }
+  rms_scale16_bf16(v, weight + col, rsqrtf(tot * (1.0f / float(Hidden)) + eps), pl, o0, o1);
   __nv_bfloat16* row_out = out + std::size_t(row) * Hidden + col;
   l2::st16<l2::Evict::first>(row_out, o0, pf);
   l2::st16<l2::Evict::first>(row_out + 8, o1, pf);
@@ -277,57 +214,23 @@ rms_norm_f32_to_bf16_generic_kernel(const float* __restrict__ x, const __nv_bflo
   constexpr int k_warps = 8;
   __shared__ float warp_red[k_warps];
 
-  const int row = int(blockIdx.x);
-  const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
-  const std::uint64_t pl = l2::policy<l2::Evict::last>();
+  const int row = int(blockIdx.x), tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const std::uint64_t pf = l2::policy<l2::Evict::first>(), pl = l2::policy<l2::Evict::last>();
   const float* row_base = x + std::size_t(row) * hidden;
   __nv_bfloat16* out_base = out + std::size_t(row) * hidden;
 
   float ss = 0.0f;
   for (int col = tid * 16; col < hidden; col += k_block_threads * 16) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float4 f = *reinterpret_cast<const float4*>(row_base + col + i * 4);
-      ss = fmaf(f.x, f.x, ss);
-      ss = fmaf(f.y, f.y, ss);
-      ss = fmaf(f.z, f.z, ss);
-      ss = fmaf(f.w, f.w, ss);
-    }
+    float tmp[16];
+    ss += load16_ss<false>(row_base + col, pf, tmp);
   }
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-  if (lane == 0) warp_red[warp] = ss;
-  __syncthreads();
-  float tot = 0.0f;
-#pragma unroll
-  for (int w = 0; w < k_warps; ++w) tot += warp_red[w];
-  const float inv = rsqrtf(tot * (1.0f / float(hidden)) + eps);
+  const float inv = rsqrtf(block_reduce_sum<k_warps>(ss, warp_red, warp, lane) * (1.0f / float(hidden)) + eps);
 
   for (int col = tid * 16; col < hidden; col += k_block_threads * 16) {
     float v[16];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float4 f = *reinterpret_cast<const float4*>(row_base + col + i * 4);
-      v[4 * i + 0] = f.x;
-      v[4 * i + 1] = f.y;
-      v[4 * i + 2] = f.z;
-      v[4 * i + 3] = f.w;
-    }
-    const uint4 w0 = l2::ld_cached<l2::Evict::last>(weight + col, pl);
-    const uint4 w1 = l2::ld_cached<l2::Evict::last>(weight + col + 8, pl);
-    const auto* wp0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
-    const auto* wp1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
+    (void)load16_ss<false>(row_base + col, pf, v);
     uint4 o0, o1;
-    auto* op0 = reinterpret_cast<__nv_bfloat162*>(&o0);
-    auto* op1 = reinterpret_cast<__nv_bfloat162*>(&o1);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float2 f0 = __bfloat1622float2(wp0[i]);
-      const float2 f1 = __bfloat1622float2(wp1[i]);
-      op0[i] = __floats2bfloat162_rn(v[2 * i] * inv * f0.x, v[2 * i + 1] * inv * f0.y);
-      op1[i] = __floats2bfloat162_rn(v[8 + 2 * i] * inv * f1.x, v[8 + 2 * i + 1] * inv * f1.y);
-    }
+    rms_scale16_bf16(v, weight + col, inv, pl, o0, o1);
     l2::st16<l2::Evict::first>(out_base + col, o0, pf);
     l2::st16<l2::Evict::first>(out_base + col + 8, o1, pf);
   }
@@ -674,6 +577,18 @@ void scatter(Scatter op, float* h, const __nv_bfloat16* features, const std::int
   CUDA_CHECK(cudaGetLastError());
 }
 
+template <class FastFn, class GenericFn>
+void dispatch_hidden(int hidden, FastFn&& fast, GenericFn&& generic) {
+  switch (hidden) {
+    case 2048: fast.template operator()<2048>(); break;
+    case 2560: fast.template operator()<2560>(); break;
+    case 3584: fast.template operator()<3584>(); break;
+    case 4096: fast.template operator()<4096>(); break;
+    case 5120: fast.template operator()<5120>(); break;
+    default: generic(); break;
+  }
+}
+
 linear::Coded rms_norm_quantize_int8(const float* h, const __nv_bfloat16* weight, int rows, int hidden, float eps,
                                      void* memory, cudaStream_t stream) {
   if (hidden <= 0 || (hidden % 256) != 0)
@@ -681,27 +596,10 @@ linear::Coded rms_norm_quantize_int8(const float* h, const __nv_bfloat16* weight
                                 std::to_string(hidden));
   const linear::int8::CodedBuf out = linear::int8::coded_at(memory, rows, hidden);
   if (rows > 0) {
-    switch (hidden) {
-      case 2048:
-        rms_norm_quantize_int8_kernel<2048><<<rows, 2048 / 16, 0, stream>>>(h, weight, eps, out.codes, out.scale);
-        break;
-      case 2560:
-        rms_norm_quantize_int8_kernel<2560><<<rows, 2560 / 16, 0, stream>>>(h, weight, eps, out.codes, out.scale);
-        break;
-      case 3584:
-        rms_norm_quantize_int8_kernel<3584><<<rows, 3584 / 16, 0, stream>>>(h, weight, eps, out.codes, out.scale);
-        break;
-      case 4096:
-        rms_norm_quantize_int8_kernel<4096><<<rows, 4096 / 16, 0, stream>>>(h, weight, eps, out.codes, out.scale);
-        break;
-      case 5120:
-        rms_norm_quantize_int8_kernel<5120><<<rows, 5120 / 16, 0, stream>>>(h, weight, eps, out.codes, out.scale);
-        break;
-      default:
-        rms_norm_quantize_int8_generic_kernel<<<rows, k_block_threads, 0, stream>>>(h, weight, hidden, eps, out.codes,
-                                                                                    out.scale);
-        break;
-    }
+    dispatch_hidden(
+        hidden,
+        [&]<int H>() { rms_norm_quantize_int8_kernel<H><<<rows, H / 16, 0, stream>>>(h, weight, eps, out.codes, out.scale); },
+        [&] { rms_norm_quantize_int8_generic_kernel<<<rows, k_block_threads, 0, stream>>>(h, weight, hidden, eps, out.codes, out.scale); });
     CUDA_CHECK(cudaGetLastError());
   }
   return out.view();
@@ -714,26 +612,10 @@ void rms_norm_f32_to_bf16(const float* h, const __nv_bfloat16* weight, int rows,
   if (hidden <= 0 || (hidden % 16) != 0)
     throw std::invalid_argument("rms_norm_f32_to_bf16: hidden must be a positive multiple of 16, got " +
                                 std::to_string(hidden));
-  switch (hidden) {
-    case 2048:
-      rms_norm_f32_to_bf16_kernel<2048><<<rows, 2048 / 16, 0, stream>>>(h, weight, eps, out);
-      break;
-    case 2560:
-      rms_norm_f32_to_bf16_kernel<2560><<<rows, 2560 / 16, 0, stream>>>(h, weight, eps, out);
-      break;
-    case 3584:
-      rms_norm_f32_to_bf16_kernel<3584><<<rows, 3584 / 16, 0, stream>>>(h, weight, eps, out);
-      break;
-    case 4096:
-      rms_norm_f32_to_bf16_kernel<4096><<<rows, 4096 / 16, 0, stream>>>(h, weight, eps, out);
-      break;
-    case 5120:
-      rms_norm_f32_to_bf16_kernel<5120><<<rows, 5120 / 16, 0, stream>>>(h, weight, eps, out);
-      break;
-    default:
-      rms_norm_f32_to_bf16_generic_kernel<<<rows, k_block_threads, 0, stream>>>(h, weight, hidden, eps, out);
-      break;
-  }
+  dispatch_hidden(
+      hidden,
+      [&]<int H>() { rms_norm_f32_to_bf16_kernel<H><<<rows, H / 16, 0, stream>>>(h, weight, eps, out); },
+      [&] { rms_norm_f32_to_bf16_generic_kernel<<<rows, k_block_threads, 0, stream>>>(h, weight, hidden, eps, out); });
   CUDA_CHECK(cudaGetLastError());
 }
 

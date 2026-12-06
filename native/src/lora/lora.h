@@ -83,6 +83,13 @@ struct Stack {
 
 Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy = {});
 
+inline std::string_view strip_prefixes(std::string_view sv) noexcept {
+  for (std::string_view pfx : {"model.", "diffusion_model.", "transformer."}) {
+    if (sv.starts_with(pfx)) sv.remove_prefix(pfx.size());
+  }
+  return sv;
+}
+
 std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key);
 std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory,
                                   cudaStream_t stream);

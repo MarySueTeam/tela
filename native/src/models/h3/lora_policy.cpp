@@ -7,17 +7,6 @@
 namespace h3::model {
 namespace {
 
-constexpr std::string_view k_model_prefix = "model.";
-constexpr std::string_view k_dm_prefix = "diffusion_model.";
-constexpr std::string_view k_transformer_prefix = "transformer.";
-
-std::string_view strip_prefixes(std::string_view sv) noexcept {
-  if (sv.starts_with(k_model_prefix)) sv.remove_prefix(k_model_prefix.size());
-  if (sv.starts_with(k_dm_prefix)) sv.remove_prefix(k_dm_prefix.size());
-  if (sv.starts_with(k_transformer_prefix)) sv.remove_prefix(k_transformer_prefix.size());
-  return sv;
-}
-
 bool is_lora_tensor_name(std::string_view sv) noexcept {
   return sv.ends_with(".lora_A.weight") || sv.ends_with(".lora_B.weight") ||
          sv.ends_with(".lora_down.weight") || sv.ends_with(".lora_up.weight") ||
@@ -26,7 +15,7 @@ bool is_lora_tensor_name(std::string_view sv) noexcept {
 
 bool is_dit_overlay_tensor_name(std::string_view name) noexcept {
   if (name.starts_with("dwd_") || is_lora_tensor_name(name)) return false;
-  const std::string_view bare = strip_prefixes(name);
+  const std::string_view bare = lora::strip_prefixes(name);
   return bare.starts_with("blocks.") || bare.starts_with("token_refiner.") || bare.starts_with("final_layer.") ||
          bare.starts_with("video_patch_proj.") || bare.starts_with("audio_patch_proj.") ||
          bare.starts_with("condition_proj.") || bare == "adaln_t_table" || bare == "rope.inv_freq" ||
@@ -49,7 +38,7 @@ bool any_tensor_name(const std::filesystem::path& path, Pred&& pred) {
 }
 
 std::optional<lora::Alias> h3_lora_alias(std::string_view raw_key) {
-  const std::string_view bare = strip_prefixes(raw_key);
+  const std::string_view bare = lora::strip_prefixes(raw_key);
   if (bare == "context_embedder") return lora::Alias{"condition_proj", 0, false};
 
   std::string_view out_prefix;

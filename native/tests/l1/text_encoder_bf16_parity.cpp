@@ -311,6 +311,18 @@ void run_synth_bf16_parity(const SynthSpec& sp, const fs::path& tok_dir, cudaStr
           std::string(sp.name) + ": Pinned::total_pinned_bytes() leaked after Encoder close");
 }
 
+double check_finite_rms(const std::vector<__nv_bfloat16>& states, std::size_t expected_len, const char* label) {
+  require(states.size() == expected_len, std::string(label) + ": output shape mismatch");
+  double norm_sq = 0.0;
+  for (const __nv_bfloat16& v : states) {
+    const float f = te::detail::bf16_to_f32(v);
+    require(std::isfinite(f), std::string(label) + ": non-finite hidden state");
+    norm_sq += double(f) * double(f);
+  }
+  require(norm_sq > 1.0, std::string(label) + ": degenerate zero hidden states");
+  return std::sqrt(norm_sq / double(states.size()));
+}
+
 void run_real_checkpoint_smoke(const fs::path& ckpt, const fs::path& tok_dir, const char* label, int want_hidden,
                                int want_vblocks, cudaStream_t stream) {
   if (!fs::is_regular_file(ckpt)) return;
@@ -322,16 +334,9 @@ void run_real_checkpoint_smoke(const fs::path& ckpt, const fs::path& tok_dir, co
             std::string(label) + ": real checkpoint Config::load mismatch");
     const auto ids = te::tokenizer(*enc).encode("A sharp photograph of a red ceramic espresso cup on a marble counter.");
     const auto states = te::encode_tokens(*enc, {.ids = ids, .apply_final_norm = true}, stream);
-    require(states.size() == ids.size() * std::size_t(cfg.hidden), std::string(label) + ": text output shape mismatch");
-    double norm_sq = 0.0;
-    for (const __nv_bfloat16& v : states) {
-      const float f = te::detail::bf16_to_f32(v);
-      require(std::isfinite(f), std::string(label) + ": non-finite hidden state");
-      norm_sq += double(f) * double(f);
-    }
-    require(norm_sq > 1.0, std::string(label) + ": degenerate zero hidden states");
+    const double rms = check_finite_rms(states, ids.size() * std::size_t(cfg.hidden), label);
     std::printf("  [PASS] %-14s text-only (load_vision=false) hidden=%d layers=%d rows=%zu rms=%.3f\n", label,
-                cfg.hidden, cfg.layers, ids.size(), std::sqrt(norm_sq / double(states.size())));
+                cfg.hidden, cfg.layers, ids.size(), rms);
   }
   require(Pinned::total_pinned_bytes() == pins_before,
           std::string(label) + ": pinned bytes leaked after text-only Encoder close");
@@ -359,18 +364,9 @@ void run_real_checkpoint_smoke(const fs::path& ckpt, const fs::path& tok_dir, co
          .vision_spans = std::span(&vspan, 1),
          .apply_final_norm = true},
         stream);
-    require(states.size() == t.ids.size() * std::size_t(cfg.hidden),
-            std::string(label) + ": multimodal output shape mismatch");
-    double norm_sq = 0.0;
-    for (const __nv_bfloat16& v : states) {
-      const float f = te::detail::bf16_to_f32(v);
-      require(std::isfinite(f), std::string(label) + ": non-finite multimodal hidden state");
-      norm_sq += double(f) * double(f);
-    }
-    require(norm_sq > 1.0, std::string(label) + ": degenerate multimodal hidden states");
+    const double rms = check_finite_rms(states, t.ids.size() * std::size_t(cfg.hidden), label);
     std::printf("  [PASS] %-14s multimodal (vblocks=%d vhidden=%d vhd=%d) rows=%zu rms=%.3f\n", label,
-                cfg.vision_blocks, cfg.vision_hidden, cfg.vision_head_dim, t.ids.size(),
-                std::sqrt(norm_sq / double(states.size())));
+                cfg.vision_blocks, cfg.vision_hidden, cfg.vision_head_dim, t.ids.size(), rms);
   }
   require(Pinned::total_pinned_bytes() == pins_before,
           std::string(label) + ": pinned bytes leaked after multimodal Encoder close");

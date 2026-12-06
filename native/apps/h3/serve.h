@@ -749,6 +749,19 @@ inline std::optional<engine::ProbedModel> probe_cached(const std::filesystem::pa
   return probed;
 }
 
+inline std::optional<engine::ModelSpec> probe_model_in_roots(std::string_view model,
+                                                             std::span<const parse::ModelRoot> roots) {
+  if (model.empty()) return std::nullopt;
+  std::error_code ec;
+  for (const parse::ModelRoot& rt : roots) {
+    if (rt.dir.empty()) continue;
+    const std::filesystem::path cand = rt.dir / "diffusion_models" / model;
+    if (std::filesystem::exists(cand, ec))
+      if (auto p = probe_cached(cand)) return p->spec;
+  }
+  return std::nullopt;
+}
+
 inline nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots,
                                             std::string_view active_model = {}) {
   namespace fs = std::filesystem;
@@ -1457,19 +1470,9 @@ class ApiRouter {
 
   std::optional<engine::ModelSpec> lookup_model_spec(std::string_view model,
                                                      std::span<const parse::ModelRoot> roots) const {
-    if (backend_.resolve_spec) {
+    if (backend_.resolve_spec)
       if (auto s = backend_.resolve_spec(model)) return s;
-    }
-    if (model.empty()) return std::nullopt;
-    std::error_code ec;
-    for (const parse::ModelRoot& rt : roots) {
-      if (rt.dir.empty()) continue;
-      const std::filesystem::path cand = rt.dir / "diffusion_models" / model;
-      if (std::filesystem::exists(cand, ec)) {
-        if (auto p = probe_cached(cand)) return p->spec;
-      }
-    }
-    return std::nullopt;
+    return probe_model_in_roots(model, roots);
   }
 
   HttpResponse handle_video_create(const HttpRequest& req) {

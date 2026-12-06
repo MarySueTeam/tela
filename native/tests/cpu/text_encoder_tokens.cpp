@@ -195,6 +195,27 @@ void check_config_load_and_mrope() {
                          0, false);
     check::require(!check::error_of([&] { (void)Config::load(Safetensors(bad_hid)); }).empty(),
                    "hidden%256!=0 must fail fast");
+
+    auto write_i8_embed = [&](const fs::path& dst, std::string_view cq_json) {
+      std::vector<std::byte> w(std::size_t(4) * 256, std::byte{0});
+      std::vector<float> s(4, 1.0f);
+      std::vector<std::pair<std::string, TensorView>> ts = {
+          {"model.embed_tokens.weight", {Dtype::i8, {4, 256}, w.data(), w.size()}},
+          {"model.embed_tokens.weight_scale", {Dtype::f32, {4, 1}, reinterpret_cast<const std::byte*>(s.data()), s.size() * 4}},
+          {"model.embed_tokens.comfy_quant",
+           {Dtype::u8, {std::int64_t(cq_json.size())}, reinterpret_cast<const std::byte*>(cq_json.data()), cq_json.size()}},
+      };
+      write_safetensors(dst, ts);
+    };
+    const fs::path convrot_emb = tmp.dir / "convrot_embed.safetensors";
+    write_i8_embed(convrot_emb, R"({"format":"int8","convrot":true})");
+    const std::string cr_err = check::error_of([&] { (void)detail::read_embed_meta(Safetensors(convrot_emb)); });
+    check::require(cr_err.find("convrot-256") != std::string::npos && cr_err.find("issue #99") != std::string::npos,
+                   "convrot embed_tokens must fail fast with issue #99 hint, got: " + cr_err);
+    const fs::path plain_emb = tmp.dir / "plain_i8_embed.safetensors";
+    write_i8_embed(plain_emb, R"({"format":"int8","convrot":false})");
+    check::require(detail::read_embed_meta(Safetensors(plain_emb)).dtype == Dtype::i8,
+                   "non-convrot int8 embed_tokens must load");
   }
 
   {

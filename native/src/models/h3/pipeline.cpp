@@ -23,6 +23,7 @@
 #include "models/h3/lora_policy.h"
 #include "models/h3/options.h"
 #include "models/h3/pack.h"
+#include "models/h3/prompt_format.h"
 #include "models/h3/refmod.h"
 #include "models/h3/request.h"
 #include "models/h3/stages.h"
@@ -71,13 +72,7 @@ struct ScopeGuard {
 };
 
 std::string meta_quant_name(const gpu::Precision& p) {
-  switch (p.weights) {
-    case linear::Format::int4: return p.linear == linear::Path::w4a8 ? "w4a8" : "w4a4";
-    case linear::Format::int8: return "int8";
-    case linear::Format::bf16: return "bf16";
-    case linear::Format::nvfp4: return p.linear == linear::Path::w4a8 ? "nvfp4a8" : "nvfp4";
-  }
-  return "int8";
+  return p.weights == linear::Format::int8 ? "int8" : parse::ascii_lower(model::quant_label(p));
 }
 
 std::string short_gpu_name(int device) {
@@ -119,7 +114,7 @@ bool same_codecs(const model::Options& a, const model::Options& b) {
   return a.text_encoder == b.text_encoder && a.video_vae == b.video_vae && a.video_vae_decode == b.video_vae_decode &&
          a.image_vae == b.image_vae && a.audio_vae == b.audio_vae && a.tokenizer == b.tokenizer &&
          a.is_vae_encode_int8 == b.is_vae_encode_int8 && a.vae_decode_precision == b.vae_decode_precision &&
-         a.text_precision == b.text_precision && a.vram_budget == b.vram_budget;
+         a.text_precision == b.text_precision && a.vram_budget_bytes == b.vram_budget_bytes;
 }
 
 plan::Settings effective_attention(const model::Options& options) {
@@ -153,19 +148,21 @@ std::string identity_of(const model::Options& o) {
   if (o.is_vae_encode_int8) id += "|vae_enc_int8=1";
   if (o.vae_decode_precision == vae::DecodePrecision::int4) id += "|vae_dec=int4";
   else if (o.vae_decode_precision == vae::DecodePrecision::int8_bf16) id += "|vae_dec=int8_bf16";
-  if (o.text_precision == text_encoder::WeightPrecision::int4) id += "|text_int4=1";
-  else if (o.text_precision == text_encoder::WeightPrecision::w4a8) id += "|text=w4a8";
-  else if (o.text_precision == text_encoder::WeightPrecision::nvfp4) id += "|text=nvfp4";
-  else if (o.text_precision == text_encoder::WeightPrecision::nvfp4a8) id += "|text=nvfp4a8";
-  else if (o.text_precision == text_encoder::WeightPrecision::bf16) id += "|text=bf16";
+  switch (o.text_precision) {
+    case text_encoder::WeightPrecision::int4: id += "|text_int4=1"; break;
+    case text_encoder::WeightPrecision::w4a8: id += "|text=w4a8"; break;
+    case text_encoder::WeightPrecision::nvfp4: id += "|text=nvfp4"; break;
+    case text_encoder::WeightPrecision::nvfp4a8: id += "|text=nvfp4a8"; break;
+    case text_encoder::WeightPrecision::bf16: id += "|text=bf16"; break;
+    case text_encoder::WeightPrecision::int8: break;
+  }
   if (o.window_frames != 0) id += "|wf=" + std::to_string(o.window_frames);
   if (o.window_overlap != 0) id += "|wo=" + std::to_string(o.window_overlap);
   if (!o.codec_opsd.ref_mask.empty()) id += "|ref_mask=" + o.codec_opsd.ref_mask.string();
   if (o.codec_opsd.mode == engine::RefTokensMode::pcrg) id += "|pcrg=1";
   else if (o.codec_opsd.is_enabled) {
-    id += "|codec_opsd=" +
-          (o.codec_opsd.video_drop ? std::to_string(*o.codec_opsd.video_drop) : std::string("threshold"));
-    id += o.codec_opsd.is_vlm_drop ? "|vlm=1" : "|vlm=0";
+    id += "|codec_opsd=" + (o.codec_opsd.video_drop ? std::to_string(*o.codec_opsd.video_drop) : std::string("threshold")) +
+          (o.codec_opsd.is_vlm_drop ? "|vlm=1" : "|vlm=0");
   }
   if (o.pack.is_remake) id += "|remake=1";
   return id;
@@ -191,8 +188,56 @@ void clear_branches(model::Model& m) noexcept {
   m.branch_heap.release_va();
 }
 
+void resolve_vae_paths(model::Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae) {
+  opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false);
+  opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false);
+  if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::exists(opts.video_vae_decode))
+    opts.video_vae = opts.video_vae_decode;
+  if (include_image_vae) {
+    if (opts.image_vae == "auto") opts.image_vae = model::find_default_image_vae(roots);
+    else if (!opts.image_vae.empty()) opts.image_vae = parse::resolve_model(opts.image_vae, "vae", roots, "image_vae");
+  }
+  opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false);
+}
+
+void check_h3_files(const model::Options& opts, bool check_ref_lora = false) {
+  engine::check_file(opts.checkpoint, "checkpoint");
+  for (const lora::File& f : opts.loras) engine::check_file(f.path, "LoRA");
+  if (!opts.dwd_adapter.empty()) engine::check_file(opts.dwd_adapter, "DWD adapter");
+  if (check_ref_lora && !opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
+}
+
+engine::CodecPaths make_codec_paths(const model::Options& o, bool refmod_only = false) {
+  return {
+      .text_encoder = refmod_only ? fs::path{} : o.text_encoder,
+      .video_vae = o.video_vae,
+      .video_vae_decode = o.video_vae_decode,
+      .image_vae = refmod_only ? fs::path{} : o.image_vae,
+      .audio_vae = o.audio_vae,
+      .tokenizer = refmod_only ? fs::path{} : o.tokenizer,
+      .models = o.models,
+      .has_explicit_models = o.has_explicit_models,
+      .is_vae_encode_int8 = o.is_vae_encode_int8,
+      .vae_decode_precision = o.vae_decode_precision,
+      .text_precision = o.text_precision,
+      .vram_budget = o.vram_budget_bytes,
+      .is_preload_codecs = o.is_preload_codecs,
+  };
+}
+
+model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& overlay,
+                                      model::CalibrateProgress on_cal = {}) {
+  return {.act_scales = o.act_scales,
+          .hessians_dir = o.hessians,
+          .adapter_overlay = overlay,
+          .explicit_models_dir = o.has_explicit_models ? o.models : fs::path{},
+          .vram_budget = o.vram_budget_bytes,
+          .nvfp4_hadamard = o.is_nvfp4_hadamard,
+          .on_calibrate = std::move(on_cal)};
+}
+
 model::Options resolve_h3_options(model::Options options) {
-  model::apply_env_defaults(options);
+  engine::apply_env_defaults(options);
   const auto roots = parse::model_search_roots(options.has_explicit_models ? options.models : fs::path{});
   cudaDeviceProp prop{};
   const bool has_fp4 = cudaGetDeviceProperties(&prop, options.device) == cudaSuccess &&
@@ -208,37 +253,25 @@ model::Options resolve_h3_options(model::Options options) {
     if (!options.has_explicit_text_precision) {
       options.text_encoder = model::find_default_text_encoder(roots, has_fp4);
     } else if (text_encoder::is_nvfp4_precision(options.text_precision)) {
-      const fs::path native = parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false);
       std::error_code ec;
-      if (!fs::is_regular_file(native, ec)) {
-        const fs::path awq =
-            parse::resolve_model(model::k_text_nvfp4_awq_file, "text_encoders", roots, "text_encoder", false);
+      if (!fs::is_regular_file(parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false), ec)) {
+        const fs::path awq = parse::resolve_model(model::k_text_nvfp4_awq_file, "text_encoders", roots, "text_encoder", false);
         if (fs::is_regular_file(awq, ec)) options.text_encoder = awq;
       }
     }
   }
   options.text_encoder = parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false);
   options.text_precision = model::resolve_text_precision(options, has_fp4);
-  options.video_vae = parse::resolve_model(options.video_vae, "vae", roots, "video_vae", false);
-  options.video_vae_decode = parse::resolve_model(options.video_vae_decode, "vae", roots, "video_vae_decode", false);
-  if (!options.has_explicit_video_vae && !fs::exists(options.video_vae) && fs::exists(options.video_vae_decode))
-    options.video_vae = options.video_vae_decode;
-  if (options.image_vae == "auto") options.image_vae = model::find_default_image_vae(roots);
-  else if (!options.image_vae.empty())
-    options.image_vae = parse::resolve_model(options.image_vae, "vae", roots, "image_vae");
-  options.audio_vae = parse::resolve_model(options.audio_vae, "vae", roots, "audio_vae", false);
+  resolve_vae_paths(options, roots, true);
   if (!options.tokenizer.empty())
     options.tokenizer = parse::resolve_model(options.tokenizer, "text_encoders", roots, "tokenizer");
   if (!options.dwd_adapter.empty()) {
-    if (!parse::is_bare_filename(options.dwd_adapter)) {
-      options.dwd_adapter = parse::resolve_model(options.dwd_adapter, "diffusion_models", roots, "dwd_adapter");
-    } else {
-      const fs::path dm = parse::resolve_model(options.dwd_adapter, "diffusion_models", roots, "dwd_adapter", false);
-      std::error_code ec;
-      options.dwd_adapter = (fs::exists(dm, ec) && !ec)
-                                ? dm
-                                : parse::resolve_model(options.dwd_adapter, "loras", roots, "dwd_adapter");
-    }
+    const fs::path dm = parse::resolve_model(options.dwd_adapter, "diffusion_models", roots, "dwd_adapter",
+                                             !parse::is_bare_filename(options.dwd_adapter));
+    std::error_code ec;
+    options.dwd_adapter = (!parse::is_bare_filename(options.dwd_adapter) || (fs::exists(dm, ec) && !ec))
+                              ? dm
+                              : parse::resolve_model(options.dwd_adapter, "loras", roots, "dwd_adapter");
   }
   for (lora::File& file : options.loras) file.path = parse::resolve_model(file.path, "loras", roots, "lora");
   for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), roots);
@@ -491,34 +524,8 @@ std::vector<engine::RefModBlock> load_refmod_blocks(std::span<const refmod::Spec
   return blocks;
 }
 
-bool has_any_h3_marker(const Safetensors& st) {
-  static constexpr std::array<std::string_view, 8> k_markers = {
-      "model.diffusion_model.blocks.0.attn.qkv_proj.weight",
-      "model.diffusion_model.blocks.0.attn.qkv_proj.q_weight",
-      "diffusion_model.blocks.0.attn.qkv_proj.weight",
-      "diffusion_model.blocks.0.attn.qkv_proj.q_weight",
-      "blocks.0.attn.qkv_proj.weight",
-      "blocks.0.attn.qkv_proj.q_weight",
-      "transformer_blocks.0.attn.to_qkv.weight",
-      "transformer.transformer_blocks.0.attn.to_qkv.weight",
-  };
-  for (std::string_view key : k_markers)
-    if (st.has(key)) return true;
-  return false;
-}
-
-bool has_audio_head_marker(const Safetensors& st) {
-  static constexpr std::array<std::string_view, 6> k_audio_markers = {
-      "model.diffusion_model.audio_patch_proj.weight",
-      "diffusion_model.audio_patch_proj.weight",
-      "audio_patch_proj.weight",
-      "transformer.audio_proj_in.weight",
-      "audio_proj_in.weight",
-      "model.diffusion_model.audio_proj_in.weight",
-  };
-  for (std::string_view key : k_audio_markers)
-    if (st.has(key)) return true;
-  return false;
+bool has_any_key(const Safetensors& st, std::initializer_list<std::string_view> keys) {
+  return std::any_of(keys.begin(), keys.end(), [&](std::string_view k) { return st.has(k); });
 }
 
 class H3Pipeline final : public engine::Pipeline {
@@ -598,7 +605,7 @@ class H3Pipeline final : public engine::Pipeline {
         if (is_recodecs) codecs_.reset();
       }
       options_ = next;
-      model_.vram_budget = next.vram_budget;
+      model_.vram_budget = next.vram_budget_bytes;
       if (is_reload) {
         load_weights(stream, fn, ctx);
       } else {
@@ -611,7 +618,7 @@ class H3Pipeline final : public engine::Pipeline {
         if (is_recache) cache_ = make_cache(stream);
       }
       if (!is_recodecs && is_preload_changed) {
-        if (codecs_) codecs_->configure(options_.vram_budget, options_.is_preload_codecs);
+        if (codecs_) codecs_->configure(options_.vram_budget_bytes, options_.is_preload_codecs);
         else if (options_.is_preload_codecs) ensure_codecs();
       } else if ((first_configure || is_recodecs || (is_reload && !codecs_)) && options_.is_preload_codecs) {
         ensure_codecs();
@@ -623,7 +630,7 @@ class H3Pipeline final : public engine::Pipeline {
         write_banner(since_ms(start) / 1000.0);
     } catch (...) {
       options_ = before;
-      model_.vram_budget = before.vram_budget;
+      model_.vram_budget = before.vram_budget_bytes;
       model_.profile = prev_profile;
       gpu_name_ = prev_gpu;
       if (is_reload || device_changed) {
@@ -673,7 +680,7 @@ class H3Pipeline final : public engine::Pipeline {
       b.blocks = b.total_blocks = model::block_count, b.resident_blocks = model_.resident_blocks;
       b.is_spark = s.eff_attn.variant == plan::Variant::spark ? 1 : 0, b.spark_topk = s.eff_attn.topk;
       b.cc = model_.profile.facts.cc, b.gpu_name = gpu_name_.c_str(), b.quant = model::quant_label(model_.profile.precision);
-      b.vram_budget = options_.vram_budget, b.encode_ms = b.dit_ms = b.decode_ms = -1.0, b.cuda_stream = stream;
+      b.vram_budget = options_.vram_budget_bytes, b.encode_ms = b.dit_ms = b.decode_ms = -1.0, b.cuda_stream = stream;
     }
 
     active_stream_ = stream;
@@ -701,18 +708,12 @@ class H3Pipeline final : public engine::Pipeline {
     out.peak_bytes = std::max(s.dit_peak_bytes, model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity());
     if (model_.profile.residency == gpu::Residency::park) park_heaps(stream);
 
-    out.frames = std::move(decoded.frames);
-    out.frame_count = decoded.frame_count;
-    out.width = decoded.width;
-    out.height = decoded.height;
+    out.frames = std::move(decoded.frames), out.frame_count = decoded.frame_count;
+    out.width = decoded.width, out.height = decoded.height;
     out.fps = (out.frame_count > 1 || model_.weights.has_audio) ? 24.f : 0.f;
-    out.audio = std::move(decoded.audio);
-    out.audio_rate = decoded.audio_rate;
-    out.latent = std::move(dit_result.video);
-    out.latent_c = model::latent_channels;
-    out.latent_t = s.request.video_t;
-    out.latent_h = s.request.video_h;
-    out.latent_w = s.request.video_w;
+    out.audio = std::move(decoded.audio), out.audio_rate = decoded.audio_rate;
+    out.latent = std::move(dit_result.video), out.latent_c = model::latent_channels;
+    out.latent_t = s.request.video_t, out.latent_h = s.request.video_h, out.latent_w = s.request.video_w;
     out.step_ms = std::move(dit_result.step_ms);
 
     const double dit_ms = dit_result.refiner_ms + std::accumulate(out.step_ms.begin(), out.step_ms.end(), 0.0);
@@ -734,9 +735,6 @@ class H3Pipeline final : public engine::Pipeline {
                             .megapixels = double(s.request.video_h) * 16 * s.request.video_w * 16 / (1024.0 * 1024.0),
                             .total_s = total_ms / 1000.0,
                             .dit_s = dit_ms / 1000.0,
-                            .encode_s = {},
-                            .decode_s = {},
-                            .joules = {},
                             .frames = frames};
     if (!in.request) line.encode_s = out.encode_ms / 1000.0, line.decode_s = out.decode_ms / 1000.0, line.vae = decoded.vae_label;
     write_text(engine::render_line(line));
@@ -754,21 +752,28 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
  private:
-  void release_resources(cudaStream_t stream) noexcept {
-    if (stream) gpu::drain_teardown(stream);
-    cache_ = engine::Cache{};
-    codecs_.reset();
+  void clear_model_state(bool release_va) noexcept {
     model_.graph_cache.reset();
-    plan::close(model_.plan);
+    if (release_va) plan::close(model_.plan);
+    else plan::release_caches(model_.plan);
     model_.arena.release();
-    model_.branch_heap.release_va();
+    if (release_va) model_.branch_heap.release_va();
+    else model_.branch_heap.reset();
     model_.ref_lora.reset();
     model_.refiner_pinned.reset();
-    model_.heap.release_va();
+    if (release_va) model_.heap.release_va();
+    else model_.heap.reset();
     model_.stream_pieces = {};
     model_.weights = {};
     model_.buffers = {};
     model_.resident_blocks = 0;
+  }
+
+  void release_resources(cudaStream_t stream) noexcept {
+    if (stream) gpu::drain_teardown(stream);
+    cache_ = engine::Cache{};
+    codecs_.reset();
+    clear_model_state(true);
     is_ready_ = false;
   }
 
@@ -777,8 +782,8 @@ class H3Pipeline final : public engine::Pipeline {
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
     const std::size_t hw = free_b + model_.arena.capacity() + model_.heap.mapped() + model_.branch_heap.mapped();
     constexpr std::size_t k_ctx_overhead = std::size_t(450) << 20;
-    if (options_.vram_budget == 0) return hw;
-    return std::min(hw, options_.vram_budget > k_ctx_overhead ? options_.vram_budget - k_ctx_overhead : 0);
+    if (options_.vram_budget_bytes == 0) return hw;
+    return std::min(hw, options_.vram_budget_bytes > k_ctx_overhead ? options_.vram_budget_bytes - k_ctx_overhead : 0);
   }
 
   void release_dit_host_pins(cudaStream_t stream) {
@@ -844,69 +849,43 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   std::string_view picture_label() const noexcept {
-    return model_.weights.has_audio ? "<Picture %d>: " : "Picture %d: ";
+    return model_.weights.has_audio ? model::prompt_format::k_video_picture_label
+                                    : model::prompt_format::k_image_picture_label;
   }
 
   engine::Codecs& ensure_codecs() {
-    if (!codecs_) {
-      codecs_ = std::make_unique<engine::Codecs>(engine::CodecPaths{
-          .text_encoder = options_.text_encoder,
-          .video_vae = options_.video_vae,
-          .video_vae_decode = options_.video_vae_decode,
-          .image_vae = options_.image_vae,
-          .audio_vae = options_.audio_vae,
-          .tokenizer = options_.tokenizer,
-          .models = options_.models,
-          .has_explicit_models = options_.has_explicit_models,
-          .is_vae_encode_int8 = options_.is_vae_encode_int8,
-          .vae_decode_precision = options_.vae_decode_precision,
-          .text_precision = options_.text_precision,
-          .vram_budget = options_.vram_budget,
-          .is_preload_codecs = options_.is_preload_codecs,
-      });
-    }
+    if (!codecs_) codecs_ = std::make_unique<engine::Codecs>(make_codec_paths(options_));
     return *codecs_;
   }
 
   engine::Cache make_cache(cudaStream_t fallback_stream) {
+    auto cur_st = [this, fallback_stream] { return active_stream_ ? active_stream_ : fallback_stream; };
     engine::Encoders encoders{
-        .prepare = [this, fallback_stream](const h3_inputs& in, const engine::Geometry& g, bool np, bool nsh, bool ng,
-                                           bool ns, bool nkf) {
-          cudaStream_t st = active_stream_ ? active_stream_ : fallback_stream;
+        .prepare = [this, cur_st](const h3_inputs& in, const engine::Geometry& g, bool np, bool nsh, bool ng, bool ns,
+                                  bool nkf) {
           engine::Codecs& codecs = ensure_codecs();
           int pf = 0;
           for (const engine::GuideGeometry& gg : g.guides)
             pf += (active_prompt_frames_ > 0) ? std::min(gg.frames, active_prompt_frames_) : gg.frames;
           const std::size_t need = codecs.encode_scratch_bytes(g, np, nsh, ng, ns, nkf);
           const std::size_t floor = np ? ((std::size_t(2200) << 20) + std::size_t(pf / 24) * (std::size_t(40) << 20)) : 0;
-          ensure_vram(st, std::max(need, floor), std::size_t(512) << 20);
+          ensure_vram(cur_st(), std::max(need, floor), std::size_t(512) << 20);
           codecs.start_prep(in, g, ng, ns);
         },
         .should_overlap = [this] { return codecs_ && codecs_->should_overlap_encode(); },
-        .set_overlap = [this](bool active) {
-          if (codecs_) codecs_->set_encode_overlap(active);
-        },
-        .prompt = [this, fallback_stream](const h3_inputs& in, const engine::Geometry& g) {
-          cudaStream_t st = active_stream_ ? active_stream_ : fallback_stream;
+        .set_overlap = [this](bool active) { if (codecs_) codecs_->set_encode_overlap(active); },
+        .prompt = [this, cur_st](const h3_inputs& in, const engine::Geometry& g) {
           const bool cap = (active_prompt_frames_ == 0) && (options_.codec_opsd.mode == engine::RefTokensMode::pcrg);
           engine::Geometry pg = g;
           if (active_prompt_frames_ > 0 && pg.guides.size() == 1 && pg.guides[0].frames > active_prompt_frames_)
             pg.guides[0].frames = active_prompt_frames_;
-          return ensure_codecs().encode_prompt(in, pg, model_.arena, st, options_.is_cache, active_gazes_, cap,
+          return ensure_codecs().encode_prompt(in, pg, model_.arena, cur_st(), options_.is_cache, active_gazes_, cap,
                                                picture_label(), active_keyframes_);
         },
-        .sheets = [this, fallback_stream](const h3_inputs& in, const engine::Geometry& g) {
-          return ensure_codecs().encode_sheets(in, g, model_.arena, active_stream_ ? active_stream_ : fallback_stream);
-        },
-        .guides = [this, fallback_stream](const h3_inputs& in, const engine::Geometry& g) {
-          return ensure_codecs().encode_guides(in, g, model_.arena, active_stream_ ? active_stream_ : fallback_stream);
-        },
-        .sound = [this, fallback_stream](const h3_inputs& in, const engine::Geometry& g) {
-          return ensure_codecs().encode_sound(in, g, model_.arena, active_stream_ ? active_stream_ : fallback_stream);
-        },
-        .keyframes = [this, fallback_stream](const engine::KeyframeInputs& kf, const engine::Geometry& g) {
-          return ensure_codecs().encode_keyframes(kf, g, model_.arena, active_stream_ ? active_stream_ : fallback_stream);
-        },
+        .sheets = [this, cur_st](const h3_inputs& in, const engine::Geometry& g) { return ensure_codecs().encode_sheets(in, g, model_.arena, cur_st()); },
+        .guides = [this, cur_st](const h3_inputs& in, const engine::Geometry& g) { return ensure_codecs().encode_guides(in, g, model_.arena, cur_st()); },
+        .sound = [this, cur_st](const h3_inputs& in, const engine::Geometry& g) { return ensure_codecs().encode_sound(in, g, model_.arena, cur_st()); },
+        .keyframes = [this, cur_st](const engine::KeyframeInputs& kf, const engine::Geometry& g) { return ensure_codecs().encode_keyframes(kf, g, model_.arena, cur_st()); },
     };
     return engine::Cache(identity_of(options_), std::move(encoders));
   }
@@ -926,24 +905,14 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   void load_weights(cudaStream_t stream, h3_progress_fn fn, void* ctx) {
-    engine::check_file(options_.checkpoint, "checkpoint");
-    for (const lora::File& f : options_.loras) engine::check_file(f.path, "LoRA");
-    if (!options_.dwd_adapter.empty()) engine::check_file(options_.dwd_adapter, "DWD adapter");
+    check_h3_files(options_);
     is_ready_ = false;
     const bool dwd_has_dit = model::has_dit_adapter_tensors(options_.dwd_adapter);
     const fs::path overlay = model::resolve_adapter_overlay(options_);
     const std::vector<lora::File> eff = effective_loras(options_, dwd_has_dit);
     const lora::Stack stack = lora::open(eff, model::linears(), model::lora_policy());
-    model_.vram_budget = options_.vram_budget;
-    model::W4A4LoadOptions w4a4_opts{
-        .act_scales = options_.act_scales,
-        .hessians_dir = options_.hessians,
-        .adapter_overlay = overlay,
-        .explicit_models_dir = options_.has_explicit_models ? options_.models : fs::path{},
-        .vram_budget = options_.vram_budget,
-        .nvfp4_hadamard = options_.is_nvfp4_hadamard,
-        .on_calibrate = {},
-    };
+    model_.vram_budget = options_.vram_budget_bytes;
+    model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(options_, overlay);
     if (dwd_has_dit) {
       log("dwd_adapter",
           std::format("folding DiT adapter overlay + LoRA from {}", options_.dwd_adapter.filename().string()));
@@ -953,21 +922,11 @@ class H3Pipeline final : public engine::Pipeline {
     }
     if (fn) {
       w4a4_opts.on_calibrate = make_calibrate_cb(fn, ctx, model_.profile.facts.cc, gpu_name_,
-                                                 model::quant_label(model_.profile.precision), options_.vram_budget, stream, {});
+                                                 model::quant_label(model_.profile.precision), options_.vram_budget_bytes, stream, {});
       w4a4_opts.on_calibrate(0, model::block_count, 0.0, "load:" + options_.checkpoint.filename().string());
     }
     if (stream) gpu::sync_setup(stream);
-    model_.graph_cache.reset();
-    plan::release_caches(model_.plan);
-    model_.arena.release();
-    model_.branch_heap.reset();
-    model_.ref_lora.reset();
-    model_.refiner_pinned.reset();
-    model_.heap.reset();
-    model_.stream_pieces = {};
-    model_.weights = {};
-    model_.buffers = {};
-    model_.resident_blocks = 0;
+    clear_model_state(false);
     model::load(model_, options_.checkpoint, stack, stream, w4a4_opts);
     model::apply_pdd_defaults(options_, model_.weights.pdd_steps, model_.weights.pdd_sigmas, model_.weights.has_audio);
     if (model_.weights.pdd_steps > 1) {
@@ -1019,32 +978,19 @@ class H3Pipeline final : public engine::Pipeline {
     const int max_frames = s.eff.frames > 0 ? engine::round_up_frames(s.eff.frames) : 0;
     const engine::inpaint::CanvasMedia cm = engine::inpaint::load_canvas(options_.canvas, max_frames);
     int full_frames = 1;
-    if (s.eff.frames == 1) {
-      full_frames = 1;
-    } else if (s.eff.frames > 1) {
-      full_frames = engine::round_up_frames(s.eff.frames);
-    } else if (cm.count == 1) {
-      full_frames = 1;
-    } else if (cm.count >= 5) {
-      full_frames = ((cm.count - 5) / 17) * 17 + 5;
-    } else {
+    if (s.eff.frames > 1) full_frames = engine::round_up_frames(s.eff.frames);
+    else if (s.eff.frames == 0 && cm.count >= 5) full_frames = ((cm.count - 5) / 17) * 17 + 5;
+    else if (s.eff.frames == 0 && cm.count != 1)
       throw std::runtime_error("inpaint: canvas video needs at least 5 frames (or pass --frames 1)");
-    }
     if (cm.count < full_frames)
       throw std::runtime_error("inpaint: canvas has " + std::to_string(cm.count) + " frames, " +
                                std::to_string(full_frames) + " needed");
 
-    int full_w = 0, full_h = 0;
-    if (s.eff.width || s.eff.height) {
-      full_w = s.eff.width, full_h = s.eff.height;
-    } else if (options_.has_explicit_megapixels) {
-      const double scale = std::sqrt(s.eff_pack.megapixels * 1024.0 * 1024.0 / (double(cm.width) * cm.height));
-      full_w = std::max(32, int(std::nearbyint(cm.width * scale / 32.0)) * 32);
-      full_h = std::max(32, int(std::nearbyint(cm.height * scale / 32.0)) * 32);
-    } else {
-      full_w = std::max(32, int(std::nearbyint(cm.width / 32.0)) * 32);
-      full_h = std::max(32, int(std::nearbyint(cm.height / 32.0)) * 32);
-    }
+    const double scale =
+        options_.has_explicit_megapixels ? std::sqrt(s.eff_pack.megapixels * 1024.0 * 1024.0 / (double(cm.width) * cm.height)) : 1.0;
+    const auto round32 = [](double v) { return std::max(32, int(std::nearbyint(v / 32.0)) * 32); };
+    const int full_w = (s.eff.width || s.eff.height) ? s.eff.width : round32(cm.width * scale);
+    const int full_h = (s.eff.width || s.eff.height) ? s.eff.height : round32(cm.height * scale);
 
     s.has_canvas = true;
     s.canvas_frames = full_frames, s.canvas_w = full_w, s.canvas_h = full_h;
@@ -1069,6 +1015,19 @@ class H3Pipeline final : public engine::Pipeline {
                                  full_w, full_h, full_frames, s.canvas_orig_mask.empty() ? "none" : "yes",
                                  s.eff_pack.denoise));
     }
+  }
+
+  engine::Prompt encode_extra_prompt(const RenderState& s, engine::Codecs& codecs, const ConditioningResult& cond,
+                                     const char* prompt_text, cudaStream_t stream) {
+    h3_inputs in = s.eff;
+    in.prompt = prompt_text;
+    engine::Geometry g = s.geometry;
+    if (s.wplan.is_windowed() && g.guides.size() == 1)
+      g.guides[0].frames = std::min(g.guides[0].frames, engine::window_pixel_frames(s.wplan.window_t));
+    ensure_vram(stream, codecs.encode_scratch_bytes(g, true, false, false, false, false), std::size_t(512) << 20);
+    return codecs.encode_prompt(in, g, model_.arena, stream, options_.is_cache,
+                                (cond.gazes && options_.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr, false,
+                                picture_label(), active_keyframes_);
   }
 
   ConditioningResult encode_conditioning(RenderState& s, engine::Codecs& codecs, cudaStream_t stream,
@@ -1099,17 +1058,8 @@ class H3Pipeline final : public engine::Pipeline {
 
     if (s.eff.cfg_scale > 1.0f) {
       const auto neg_t0 = Clock::now();
-      h3_inputs neg_in = s.eff;
-      neg_in.prompt = s.eff.prompt_neg ? s.eff.prompt_neg : "";
-      engine::Geometry neg_geom = s.geometry;
-      if (s.wplan.is_windowed() && neg_geom.guides.size() == 1)
-        neg_geom.guides[0].frames = std::min(neg_geom.guides[0].frames, engine::window_pixel_frames(s.wplan.window_t));
-      ensure_vram(stream, codecs.encode_scratch_bytes(neg_geom, true, false, false, false, false), std::size_t(512) << 20);
       cond.cfg_encoded = encoded.encoded;
-      cond.cfg_encoded->prompt_neg = codecs.encode_prompt(
-          neg_in, neg_geom, model_.arena, stream, options_.is_cache,
-          (cond.gazes && options_.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr, false, picture_label(),
-          active_keyframes_);
+      cond.cfg_encoded->prompt_neg = encode_extra_prompt(s, codecs, cond, s.eff.prompt_neg ? s.eff.prompt_neg : "", stream);
       const double neg_ms = since_ms(neg_t0);
       s.prompt_ms += neg_ms, out.encode_ms += neg_ms;
     }
@@ -1141,18 +1091,8 @@ class H3Pipeline final : public engine::Pipeline {
 
     const auto sp_t0 = Clock::now();
     win_prompts.reserve(beats.texts.size());
-    engine::Geometry wp_geom = s.geometry;
-    if (wp_geom.guides.size() == 1)
-      wp_geom.guides[0].frames = std::min(wp_geom.guides[0].frames, engine::window_pixel_frames(s.wplan.window_t));
-    ensure_vram(stream, codecs.encode_scratch_bytes(wp_geom, true, false, false, false, false), std::size_t(512) << 20);
-    for (const std::string& wp_str : beats.texts) {
-      h3_inputs wp_in = s.eff;
-      wp_in.prompt = wp_str.c_str();
-      win_prompts.push_back(codecs.encode_prompt(
-          wp_in, wp_geom, model_.arena, stream, options_.is_cache,
-          (cond.gazes && options_.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr, false, picture_label(),
-          active_keyframes_));
-    }
+    for (const std::string& wp_str : beats.texts)
+      win_prompts.push_back(encode_extra_prompt(s, codecs, cond, wp_str.c_str(), stream));
     const double sp_ms = since_ms(sp_t0);
     s.prompt_ms += sp_ms, out.encode_ms += sp_ms;
     log("context_window_prompts", std::format("windows={} ms={:.1f}", win_prompts.size(), sp_ms));
@@ -1305,13 +1245,11 @@ class H3Pipeline final : public engine::Pipeline {
     engine::Codecs& codecs = ensure_codecs();
     const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.has_guides() || s.geometry.has_keyframes() || s.has_canvas;
     const bool use_dwd = !options_.dwd_adapter.empty();
-    const bool use_img = !use_dwd && s.geometry.video_t == 1 && !options_.image_vae.empty();
-    const bool need_video_dec = !use_dwd && !use_img;
-    const bool need_image_dec = use_img;
+    const bool need_image_dec = !use_dwd && s.geometry.video_t == 1 && !options_.image_vae.empty();
     const bool need_audio = s.geometry.has_any_audio() ||
                             (s.eff_pack.audio_mode == engine::AudioMode::generate && s.geometry.audio_t > 0) ||
                             (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0);
-    codecs.check_required(need_video_enc, need_video_dec, need_image_dec, need_audio);
+    codecs.check_required(need_video_enc, !use_dwd && !need_image_dec, need_image_dec, need_audio);
     const std::size_t eff_budget_bytes = effective_budget_bytes();
     std::size_t ref_video_tokens = 0;
     for (const engine::GuideGeometry& gg : s.geometry.guides)
@@ -1387,33 +1325,34 @@ class H3Pipeline final : public engine::Pipeline {
     }
     ScopeGuard detach_hessian{[&] { model_.hessian_capture = nullptr; }};
 
-    model::Result dit_res;
-    if (!s.wplan.is_windowed()) {
-      const std::size_t stage_bytes =
-          (in.request || !s.request.dwd_adapter.empty())
-              ? 0
-              : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
-                                                     s.request.audio_t, s.eff_pack.audio_mode);
-      model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
-      gpu::sync_setup(stream);
-      out.restore_ms = since_ms(mark);
-      attach_progress(s.request.layout.rows, std::max(1, int(s.request.sigmas.size()) - 1));
-      mark = Clock::now();
-      dit_res = model::render(model_, s.request, s.eff_attn, stream);
-    } else {
-      plan::Settings win_attn = s.eff_attn;
+    plan::Settings win_attn = s.eff_attn;
+    if (s.wplan.is_windowed()) {
       win_attn.reuse_blocks = 0, win_attn.reuse_adaptive = false;
       if (win_attn.step_cache == plan::StepCache::reuse) win_attn.step_cache = plan::StepCache::off;
-      const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
+    }
+    const std::size_t stage_bytes =
+        (s.wplan.is_windowed() || in.request || !s.request.dwd_adapter.empty())
+            ? 0
+            : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
+                                                   s.request.audio_t, s.eff_pack.audio_mode);
+    if (!s.wplan.is_windowed()) {
+      model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
+    } else {
       model::prepare(model_, model::make_window_request(s.wpacked.base_request, s.ctx_windows, s.window_schedule.seq_steps),
                      win_attn, 0, stream);
-      gpu::sync_setup(stream);
-      out.restore_ms = since_ms(mark);
-      attach_progress(s.ctx_windows[0].layout.rows, int(s.ctx_windows.size()) * steps);
-      mark = Clock::now();
-      dit_res = model::render_windowed(model_, s.wpacked.base_request, s.ctx_windows, win_attn, stream,
-                                       s.window_schedule.seq_steps);
     }
+    gpu::sync_setup(stream);
+    out.restore_ms = since_ms(mark);
+    const auto& base_sigmas = s.wplan.is_windowed() ? s.wpacked.base_request.sigmas : s.request.sigmas;
+    const int base_steps = std::max(1, int(base_sigmas.size()) - 1);
+    attach_progress(s.wplan.is_windowed() ? s.ctx_windows[0].layout.rows : s.request.layout.rows,
+                    s.wplan.is_windowed() ? int(s.ctx_windows.size()) * base_steps : base_steps);
+    mark = Clock::now();
+    model::Result dit_res =
+        s.wplan.is_windowed()
+            ? model::render_windowed(model_, s.wpacked.base_request, s.ctx_windows, win_attn, stream,
+                                     s.window_schedule.seq_steps)
+            : model::render(model_, s.request, s.eff_attn, stream);
     out.sample_ms = since_ms(mark);
     if (hessian_cap) {
       gpu::sync_download(stream);
@@ -1492,19 +1431,13 @@ class H3Pipeline final : public engine::Pipeline {
 };
 
 void h3_validate(const engine::Options& common) {
-  const model::Options opts = resolve_h3_options(model::parse(common));
-  engine::check_file(opts.checkpoint, "checkpoint");
-  for (const lora::File& f : opts.loras) engine::check_file(f.path, "LoRA");
-  if (!opts.dwd_adapter.empty()) engine::check_file(opts.dwd_adapter, "DWD adapter");
-  if (!opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
+  check_h3_files(resolve_h3_options(model::parse(common)), true);
 }
 
 void h3_quantize(const engine::Options& common, const fs::path& out_path, cudaStream_t stream,
                  h3_progress_fn fn, void* ctx) {
   const model::Options opts = resolve_h3_options(model::parse(common));
-  engine::check_file(opts.checkpoint, "checkpoint");
-  for (const lora::File& lf : opts.loras) engine::check_file(lf.path, "LoRA");
-  if (!opts.dwd_adapter.empty()) engine::check_file(opts.dwd_adapter, "DWD adapter");
+  check_h3_files(opts);
 
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
@@ -1518,17 +1451,11 @@ void h3_quantize(const engine::Options& common, const fs::path& out_path, cudaSt
     }
   }
   const lora::Stack stack = lora::open(eff_loras, model::linears(), model::lora_policy());
-  model::W4A4LoadOptions w4a4_opts{
-      .act_scales = opts.act_scales,
-      .hessians_dir = opts.hessians,
-      .adapter_overlay = overlay,
-      .explicit_models_dir = opts.has_explicit_models ? opts.models : fs::path{},
-      .vram_budget = opts.vram_budget,
-      .nvfp4_hadamard = opts.is_nvfp4_hadamard,
-      .on_calibrate = make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),
-                                        opts.quantize_format == linear::Format::nvfp4 ? "NVFP4" : "W4A4",
-                                        opts.vram_budget, stream, out_path.filename().string()),
-  };
+  const model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(
+      opts, overlay,
+      make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),
+                        opts.quantize_format == linear::Format::nvfp4 ? "NVFP4" : "W4A4",
+                        opts.vram_budget_bytes, stream, out_path.filename().string()));
   if (opts.quantize_format == linear::Format::nvfp4)
     model::export_self_contained_nvfp4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
   else
@@ -1539,11 +1466,8 @@ refmod::Item encode_refmod_source(const model::RefModSource& src, const model::O
                                   const model::RefModBuildConfig& cfg, const engine::Picture* mask_pic,
                                   engine::Codecs& codecs, Arena& arena, cudaStream_t stream) {
   refmod::Item item;
-  item.kind = src.kind;
-  item.name = src.path.stem().string();
-  item.mode = "encode";
-  item.description = cfg.description;
-  item.retention = std::clamp(cfg.retention, 0.0f, 1.0f);
+  item.kind = src.kind, item.name = src.path.stem().string(), item.mode = "encode";
+  item.description = cfg.description, item.retention = std::clamp(cfg.retention, 0.0f, 1.0f);
   item.concept_type =
       cfg.concept_type.empty() ? (src.kind == refmod::Kind::audio ? "voice" : "generic") : cfg.concept_type;
   if (src.kind == refmod::Kind::image) {
@@ -1552,73 +1476,64 @@ refmod::Item encode_refmod_source(const model::RefModSource& src, const model::O
     h3_inputs in{};
     in.sheet = view.rgb, in.sheet_width = view.width, in.sheet_height = view.height;
     in.sheets = &view, in.sheet_count = 1, in.frames = 1;
-    const engine::Geometry g = engine::geometry(in, opts.pack);
-    std::vector<engine::Sheet> encoded = codecs.encode_sheets(in, g, arena, stream);
-    item.t = 1, item.h = encoded[0].h, item.w = encoded[0].w;
-    item.latent = std::move(encoded[0].latent);
-    item.source = "image";
-    item.source_shape = "1x" + std::to_string(item.h) + "x" + std::to_string(item.w);
-    if (mask_pic) refmod::apply_mask(item, mask_pic->rgb, mask_pic->width, mask_pic->height);
+    engine::Sheet encoded = codecs.encode_sheets(in, engine::geometry(in, opts.pack), arena, stream).at(0);
+    item.t = 1, item.h = encoded.h, item.w = encoded.w, item.latent = std::move(encoded.latent), item.source = "image";
   } else if (src.kind == refmod::Kind::video) {
-    const int max_clip_frames = cfg.max_frames <= 0 ? 0 : engine::round_up_frames(cfg.max_frames);
-    const engine::Clip clip = engine::read_clip(src.path, max_clip_frames);
+    const engine::Clip clip =
+        engine::read_clip(src.path, cfg.max_frames <= 0 ? 0 : engine::round_up_frames(cfg.max_frames));
     const h3_video vid{clip.frames.data(), clip.count, clip.width, clip.height, 24.f, src.megapixels, nullptr, 0, 0, 0};
     h3_inputs in{};
     in.guides = &vid, in.guide_count = 1, in.frames = cfg.max_frames;
-    const engine::Geometry g = engine::geometry(in, opts.pack);
-    engine::Guide encoded = codecs.encode_guides(in, g, arena, stream).at(0);
-    item.t = encoded.t, item.h = encoded.h, item.w = encoded.w;
-    item.latent = std::move(encoded.latent);
-    item.source = "video";
-    item.source_shape = std::to_string(item.t) + "x" + std::to_string(item.h) + "x" + std::to_string(item.w);
-    if (mask_pic) refmod::apply_mask(item, mask_pic->rgb, mask_pic->width, mask_pic->height);
+    engine::Guide encoded = codecs.encode_guides(in, engine::geometry(in, opts.pack), arena, stream).at(0);
+    item.t = encoded.t, item.h = encoded.h, item.w = encoded.w, item.latent = std::move(encoded.latent), item.source = "video";
   } else {
     const engine::Pcm pcm = engine::read_pcm(src.path);
-    const int cap = std::max(1, int(std::llround(cfg.max_seconds * double(pcm.rate))));
-    const int use_samples = std::min(pcm.count, cap);
+    const int use_samples = std::min(pcm.count, std::max(1, int(std::llround(cfg.max_seconds * double(pcm.rate)))));
     auto [latent, steps] = codecs.encode_audio_ref(pcm.samples.data(), use_samples, 2, pcm.rate, arena, stream);
-    item.t = steps, item.h = 0, item.w = 0, item.sample_rate = refmod::k_default_sample_rate;
-    item.latent = std::move(latent);
-    item.source = "audio";
-    item.source_shape = std::to_string(item.t);
+    item.t = steps, item.sample_rate = refmod::k_default_sample_rate, item.latent = std::move(latent);
+    item.source = "audio", item.source_shape = std::to_string(item.t);
+    return item;
   }
+  item.source_shape = std::to_string(item.t) + "x" + std::to_string(item.h) + "x" + std::to_string(item.w);
+  if (mask_pic) refmod::apply_mask(item, mask_pic->rgb, mask_pic->width, mask_pic->height);
   return item;
 }
 
+double parse_size_mp(std::string_view flag, std::string_view spec, std::string_view size_sv) {
+  const std::string low = parse::ascii_lower(size_sv);
+  if (low.ends_with("mp")) {
+    const double mp = parse::number<double>(flag, spec, std::string_view(low).substr(0, low.size() - 2));
+    if (!(mp > 0.0)) throw std::runtime_error("refmod: " + std::string(flag) + " megapixels must be positive");
+    return mp;
+  }
+  const std::size_t x = low.find('x');
+  if (x == std::string::npos) throw std::runtime_error("refmod: " + std::string(flag) + " size must be <float>mp or WxH");
+  const int w = parse::number<int>(flag, spec, std::string_view(low).substr(0, x));
+  const int h = parse::number<int>(flag, spec, std::string_view(low).substr(x + 1));
+  if (w <= 0 || h <= 0) throw std::runtime_error("refmod: " + std::string(flag) + " WxH must be positive");
+  return double(w) * double(h) / (1024.0 * 1024.0);
+}
+
 model::RefModSource parse_refmod_ref_arg(std::string_view spec) {
-  const std::size_t sep = spec.find_last_of("/\\");
-  const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
-  const std::size_t colon = spec.find(':', base_start);
+  const std::size_t sep = spec.find_last_of("/\\"), base = (sep == std::string_view::npos) ? 0 : sep + 1;
+  const std::size_t colon = spec.find(':', base);
   const std::string_view path_sv = (colon == std::string_view::npos) ? spec : spec.substr(0, colon);
   const std::string_view size_sv = (colon == std::string_view::npos) ? std::string_view{} : spec.substr(colon + 1);
   if (path_sv.empty()) throw std::runtime_error("refmod: --ref path is empty");
   const fs::path p(path_sv);
   const std::string ext = parse::ascii_lower(p.extension().string());
+  auto has_ext = [&](std::initializer_list<std::string_view> xs) {
+    return std::find(xs.begin(), xs.end(), ext) != xs.end();
+  };
   refmod::Kind kind = refmod::Kind::image;
-  if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp") {
-    kind = refmod::Kind::image;
-  } else if (ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm" || ext == ".avi") {
-    kind = refmod::Kind::video;
-  } else if (ext == ".wav" || ext == ".mp3" || ext == ".flac" || ext == ".m4a" || ext == ".ogg" || ext == ".aac") {
-    kind = refmod::Kind::audio;
-  } else {
-    throw std::runtime_error("refmod: unsupported --ref extension '" + ext + "'");
-  }
+  if (has_ext({".png", ".jpg", ".jpeg", ".webp", ".bmp"})) kind = refmod::Kind::image;
+  else if (has_ext({".mp4", ".mov", ".mkv", ".webm", ".avi"})) kind = refmod::Kind::video;
+  else if (has_ext({".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"})) kind = refmod::Kind::audio;
+  else throw std::runtime_error("refmod: unsupported --ref extension '" + ext + "'");
   double mp = 0.0;
   if (!size_sv.empty()) {
     if (kind == refmod::Kind::audio) throw std::runtime_error("refmod: audio --ref does not take a size");
-    const std::string low = parse::ascii_lower(size_sv);
-    if (low.ends_with("mp")) {
-      mp = parse::number<double>("--ref", spec, std::string_view(low).substr(0, low.size() - 2));
-      if (!(mp > 0.0)) throw std::runtime_error("refmod: --ref megapixels must be positive");
-    } else {
-      const std::size_t x = low.find('x');
-      if (x == std::string::npos) throw std::runtime_error("refmod: --ref size must be <float>mp or WxH");
-      const int w = parse::number<int>("--ref", spec, std::string_view(low).substr(0, x));
-      const int h = parse::number<int>("--ref", spec, std::string_view(low).substr(x + 1));
-      if (w <= 0 || h <= 0) throw std::runtime_error("refmod: --ref WxH must be positive");
-      mp = double(w) * double(h) / (1024.0 * 1024.0);
-    }
+    mp = parse_size_mp("--ref", spec, size_sv);
   }
   return {kind, p, mp};
 }
@@ -1631,8 +1546,17 @@ const engine::Family& family() {
   static const engine::Family k_h3_family{
       .name = "h3",
       .probe = [](const Safetensors& st) -> std::optional<engine::ModelSpec> {
-        if (!has_any_h3_marker(st)) return std::nullopt;
-        const bool has_audio = has_audio_head_marker(st);
+        if (!has_any_key(st, {"model.diffusion_model.blocks.0.attn.qkv_proj.weight",
+                              "model.diffusion_model.blocks.0.attn.qkv_proj.q_weight",
+                              "diffusion_model.blocks.0.attn.qkv_proj.weight",
+                              "diffusion_model.blocks.0.attn.qkv_proj.q_weight", "blocks.0.attn.qkv_proj.weight",
+                              "blocks.0.attn.qkv_proj.q_weight", "transformer_blocks.0.attn.to_qkv.weight",
+                              "transformer.transformer_blocks.0.attn.to_qkv.weight"}))
+          return std::nullopt;
+        const bool has_audio =
+            has_any_key(st, {"model.diffusion_model.audio_patch_proj.weight", "diffusion_model.audio_patch_proj.weight",
+                             "audio_patch_proj.weight", "transformer.audio_proj_in.weight", "audio_proj_in.weight",
+                             "model.diffusion_model.audio_proj_in.weight"});
         return engine::ModelSpec{"h3", model::block_count, 32, model::latent_channels,
                                  has_audio ? 24.f : 0.f, has_audio, has_audio};
       },
@@ -1684,7 +1608,7 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
                          const std::vector<lora::File>& next_eff) {
   return !is_ready || next.checkpoint != cur.checkpoint || next.device != cur.device ||
          next.dwd_adapter != cur.dwd_adapter || resolve_adapter_overlay(next) != resolve_adapter_overlay(cur) ||
-         next.vram_budget != cur.vram_budget || next.act_scales != cur.act_scales ||
+         next.vram_budget_bytes != cur.vram_budget_bytes || next.act_scales != cur.act_scales ||
          next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
          next_precision.weights != cur_precision.weights ||
          !same_loras(loras_with(next_eff, lora::Apply::fold), loras_with(cur_eff, lora::Apply::fold));
@@ -1699,21 +1623,15 @@ RefModBuildSummary build_refmod(std::span<const std::string_view> option_pairs,
     throw std::runtime_error("refmod: at most 256 --ref inputs are supported per bundle");
   const auto t0 = Clock::now();
   Options opts = parse(option_pairs);
-  apply_env_defaults(opts);
+  engine::apply_env_defaults(opts);
   const fs::path explicit_models = opts.has_explicit_models ? opts.models : fs::path{};
-  const auto roots = parse::model_search_roots(explicit_models);
-  opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false);
-  opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false);
-  if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::exists(opts.video_vae_decode))
-    opts.video_vae = opts.video_vae_decode;
-  opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false);
+  resolve_vae_paths(opts, parse::model_search_roots(explicit_models), false);
 
   const fs::path out_path = refmod::resolve_save_path(out_spec, parse::writable_models_dir(explicit_models));
   bool need_video = false, need_audio = false;
   for (const RefModSource& src : sources) {
     engine::check_file(src.path, "ref");
-    if (src.kind == refmod::Kind::audio) need_audio = true;
-    else need_video = true;
+    (src.kind == refmod::Kind::audio ? need_audio : need_video) = true;
   }
   std::optional<engine::Picture> mask_pic;
   if (!cfg.mask.empty()) {
@@ -1725,25 +1643,9 @@ RefModBuildSummary build_refmod(std::span<const std::string_view> option_pairs,
   verify_device_select(cudaSetDevice(opts.device), opts.device, "cudaSetDevice", __FILE__, __LINE__);
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
-  ScopeGuard destroy_stream{[&] {
-    if (stream) (void)cudaStreamDestroy(stream);
-  }};
+  ScopeGuard destroy_stream{[&] { if (stream) (void)cudaStreamDestroy(stream); }};
 
-  engine::Codecs codecs(engine::CodecPaths{
-      .text_encoder = {},
-      .video_vae = opts.video_vae,
-      .video_vae_decode = opts.video_vae_decode,
-      .image_vae = {},
-      .audio_vae = opts.audio_vae,
-      .tokenizer = {},
-      .models = opts.models,
-      .has_explicit_models = opts.has_explicit_models,
-      .is_vae_encode_int8 = opts.is_vae_encode_int8,
-      .vae_decode_precision = opts.vae_decode_precision,
-      .text_precision = opts.text_precision,
-      .vram_budget = opts.vram_budget,
-      .is_preload_codecs = opts.is_preload_codecs,
-  });
+  engine::Codecs codecs(make_codec_paths(opts, true));
   codecs.check_required(need_video, false, false, need_audio);
 
   Arena arena;
@@ -1773,8 +1675,7 @@ int run_refmod_cli(int argc, char** argv) {
   RefModBuildConfig cfg;
   std::vector<std::string> opt_storage;
 
-  int i = 0;
-  if (argc > 0 && std::string_view(argv[0]) == "refmod") i = 1;
+  int i = (argc > 0 && std::string_view(argv[0]) == "refmod") ? 1 : 0;
   auto need = [&](std::string_view flag, const std::optional<std::string>& eq) -> std::string {
     if (eq) return *eq;
     if (i >= argc) throw std::runtime_error("refmod: --" + std::string(flag) + " requires a value");
@@ -1784,9 +1685,8 @@ int run_refmod_cli(int argc, char** argv) {
     const std::string_view raw = argv[i++];
     std::string key;
     std::optional<std::string> eq;
-    if (raw == "-o") {
-      key = "output";
-    } else if (raw.starts_with("--")) {
+    if (raw == "-o") key = "output";
+    else if (raw.starts_with("--")) {
       const std::string_view body = raw.substr(2);
       const std::size_t pos = body.find('=');
       key = std::string(body.substr(0, pos));
@@ -1794,26 +1694,18 @@ int run_refmod_cli(int argc, char** argv) {
     } else {
       throw std::runtime_error("refmod: unexpected argument '" + std::string(raw) + "'");
     }
-    if (key == "ref") {
-      sources.push_back(parse_refmod_ref_arg(need(key, eq)));
-    } else if (key == "output") {
-      output = need(key, eq);
-    } else if (key == "name") {
-      cfg.name = need(key, eq);
-    } else if (key == "concept" || key == "concept-type") {
-      cfg.concept_type = need(key, eq);
-    } else if (key == "description") {
-      cfg.description = need(key, eq);
-    } else if (key == "mask") {
-      cfg.mask = need(key, eq);
-    } else if (key == "retention") {
+    if (key == "ref") sources.push_back(parse_refmod_ref_arg(need(key, eq)));
+    else if (key == "output") output = need(key, eq);
+    else if (key == "name") cfg.name = need(key, eq);
+    else if (key == "concept" || key == "concept-type") cfg.concept_type = need(key, eq);
+    else if (key == "description") cfg.description = need(key, eq);
+    else if (key == "mask") cfg.mask = need(key, eq);
+    else if (key == "retention") {
       const std::string val = need(key, eq);
       if (const auto preset = refmod::parse_retention_preset(val)) cfg.retention = *preset;
-      else {
-        cfg.retention = parse::number<float>("--retention", val, val);
-        if (!(cfg.retention >= 0.f && cfg.retention <= 1.f))
-          throw std::runtime_error("refmod: --retention must be in [0, 1]");
-      }
+      else if (cfg.retention = parse::number<float>("--retention", val, val);
+               !(cfg.retention >= 0.f && cfg.retention <= 1.f))
+        throw std::runtime_error("refmod: --retention must be in [0, 1]");
     } else if (key == "max-seconds") {
       const std::string val = need(key, eq);
       cfg.max_seconds = parse::number<double>("--max-seconds", val, val);
@@ -1830,32 +1722,16 @@ int run_refmod_cli(int argc, char** argv) {
       else throw std::runtime_error("refmod: --dtype must be one of f32 f16 bf16");
     } else if (key == "size") {
       const std::string val = need(key, eq);
-      const std::string low = parse::ascii_lower(val);
-      if (low.ends_with("mp")) {
-        const double mp = parse::number<double>("--size", val, std::string_view(low).substr(0, low.size() - 2));
-        if (!(mp > 0.0)) throw std::runtime_error("refmod: --size must be positive");
-        opt_storage.push_back("megapixels=" + std::to_string(mp));
-      } else {
-        const std::size_t x = low.find('x');
-        if (x == std::string::npos) throw std::runtime_error("refmod: --size must be <float>mp or WxH");
-        const int w = parse::number<int>("--size", val, std::string_view(low).substr(0, x));
-        const int h = parse::number<int>("--size", val, std::string_view(low).substr(x + 1));
-        if (w <= 0 || h <= 0) throw std::runtime_error("refmod: --size WxH must be positive");
-        opt_storage.push_back("megapixels=" + std::to_string(double(w) * double(h) / (1024.0 * 1024.0)));
-      }
+      opt_storage.push_back("megapixels=" + std::to_string(parse_size_mp("--size", val, val)));
     } else {
-      std::string val;
-      if (eq) val = *eq;
-      else if (i < argc && !std::string_view(argv[i]).starts_with("-")) val = argv[i++];
+      const std::string val = eq ? *eq : (i < argc && !std::string_view(argv[i]).starts_with("-") ? argv[i++] : "");
       opt_storage.push_back(val.empty() ? key : (key + "=" + val));
     }
   }
   if (sources.empty()) throw std::runtime_error("refmod: at least one --ref <path> is required");
   if (output.empty()) throw std::runtime_error("refmod: -o <name|path> is missing");
 
-  std::vector<std::string_view> views;
-  views.reserve(opt_storage.size());
-  for (const std::string& s : opt_storage) views.emplace_back(s);
+  std::vector<std::string_view> views(opt_storage.begin(), opt_storage.end());
   const RefModBuildSummary res = build_refmod(views, sources, output, cfg);
   std::printf("saved %s (v%d, %d item%s, %d tokens, %.1f ms)\n", res.output_path.string().c_str(),
               res.format_version, res.item_count, res.item_count == 1 ? "" : "s", res.total_tokens, res.elapsed_ms);

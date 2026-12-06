@@ -486,15 +486,7 @@ int serve(const ServeConfig& cfg) {
                           roots = st.model_roots](std::string_view model) -> std::optional<engine::ModelSpec> {
     const std::string low = ascii_lower(model);
     if (model.empty() || low == "default" || low == "tela" || model == default_model) return startup_spec;
-    std::error_code ec;
-    for (const parse::ModelRoot& rt : roots) {
-      if (rt.dir.empty()) continue;
-      const fs::path cand = rt.dir / "diffusion_models" / model;
-      if (fs::exists(cand, ec)) {
-        if (auto p = probe_cached(cand)) return p->spec;
-      }
-    }
-    return std::nullopt;
+    return probe_model_in_roots(model, roots);
   };
   backend.vram_mb = [&] { return query_vram_mb(st.device); };
   backend.free_vram = [&] {

@@ -497,18 +497,18 @@ int main() {
 
       {
         const model::Options d{};
-        require(d.vram_budget == 0 && d.window_frames == 0 && d.window_overlap == 0 && !d.is_window_rope_global,
+        require(d.vram_budget_bytes == 0 && d.window_frames == 0 && d.window_overlap == 0 && !d.is_window_rope_global,
                 "Round 8 defaults");
         const model::Options o8 = parse({"vram_budget=8gb", "window_frames=73", "window_overlap=39", "window_rope=global"});
-        require(o8.vram_budget == (std::size_t(8) << 30), "vram_budget=8gb");
+        require(o8.vram_budget_bytes == (std::size_t(8) << 30), "vram_budget=8gb");
         require(o8.window_frames == 73 && o8.window_overlap == 39 && o8.is_window_rope_global, "window options");
         const model::Options omb = parse({"vram-budget=7230mb", "window-frames=0", "window-overlap=auto", "window-rope=local"}, o8);
-        require(omb.vram_budget == (std::size_t(7230) << 20), "vram-budget=7230mb");
+        require(omb.vram_budget_bytes == (std::size_t(7230) << 20), "vram-budget=7230mb");
         require(omb.window_frames == 0 && omb.window_overlap == 0 && !omb.is_window_rope_global, "window reset to auto/local");
         const model::Options oauto = parse({"vram-budget=auto"}, omb);
-        require(oauto.vram_budget == 0, "vram-budget=auto");
+        require(oauto.vram_budget_bytes == 0, "vram-budget=auto");
         const model::Options ofrac = parse({"vram-budget=7.5GiB"});
-        require(ofrac.vram_budget == (std::size_t(7680) << 20), "vram-budget=7.5GiB");
+        require(ofrac.vram_budget_bytes == (std::size_t(7680) << 20), "vram-budget=7.5GiB");
         expect_rejected("vram-budget=bogus", "vram-budget");
         expect_rejected("vram-budget=-8gb", "vram-budget");
         expect_rejected("vram-budget=0gb", "vram-budget");
@@ -630,7 +630,7 @@ int main() {
         expect_cli(h3_bin, {"render", "--prompt=hi", "--frames=-1", "-o", "out.png"}, {"--frames"});
         expect_cli(h3_bin, {"doctor", "--device"}, {"missing value", "--device"});
         expect_cli(h3_bin, {"doctor", "--models"}, {"missing value", "--models"});
-        require(cli::checkpoint_tag("minimax-h3-ref2va-int4.safetensors") == "INT4", "int4 checkpoint tag");
+        require(cli::checkpoint_format_label("minimax-h3-ref2va-int4.safetensors") == "INT4", "int4 checkpoint tag");
         {
           cli::DoctorReport h{};
           h.cuda_ok = h.ffmpeg_ok = h.ffprobe_ok = true;
