@@ -448,6 +448,220 @@ void test_mxfp8_and_nvfp4a8_host() {
           "NVFP4A8 host reference must strictly beat NVFP4 W4A4 by >1 dB");
 }
 
+void test_fp4_attn_v2_log_scale_and_ex2_oracle() {
+  auto ex2_fma = [](float x) {
+    constexpr float k_round_bias = 12582912.0f;
+    const float xc = std::fmax(x, -127.0f);
+    const float z = xc + k_round_bias;
+    const float n = z - k_round_bias;
+    const float f = xc - n;
+    const float p = std::fma(std::fma(std::fma(0.05506377f, f, 0.24234578f), f, 0.69325556f), f, 0.99994607f);
+    const float s = linear::nvfp4::bits_to_float((linear::nvfp4::float_to_bits(z) + 127u) << 23);
+    return p * s;
+  };
+  auto log_sf_ue4m3 = [](float u, float& log2_sf, float& sf_val) -> std::uint8_t {
+    constexpr float k_log2_ue4m3_max = 8.80735492206f;
+    const bool valid = u >= -6.0f;
+    const float uc = std::fmin(std::fmax(u, -6.0f), k_log2_ue4m3_max);
+    const float kf = std::floor(uc);
+    const float f = uc - kf;
+    const int m = static_cast<int>(std::nearbyint(std::fma(std::fma(2.65167199f, f, 5.30996113f), f, 0.0f)));
+    const int code = std::min(((static_cast<int>(kf) + 7) << 3) + m, 0x7E);
+    sf_val = valid ? linear::nvfp4::bits_to_float(static_cast<std::uint32_t>(code + 960) << 20) : 0.0f;
+    const float t = static_cast<float>(code & 7) * 0.125f;
+    const float l2m = std::fma(std::fma(std::fma(0.17940648f, t, -0.60327842f), t, 1.42735946f), t, 0.0f);
+    log2_sf = valid ? (static_cast<float>((code >> 3) - 7) + l2m) : 0.0f;
+    return valid ? static_cast<std::uint8_t>(code) : 0u;
+  };
+
+  double max_ex2_rel = 0.0;
+  for (int i = -12000; i <= 1200; ++i) {
+    const float x = static_cast<float>(i) * 0.01f;
+    const double ref = std::exp2(double(x));
+    const double got = double(ex2_fma(x));
+    max_ex2_rel = std::max(max_ex2_rel, std::fabs(got - ref) / ref);
+  }
+  require(max_ex2_rel < 1.5e-4, "ex2_fma Remez3 max relative error must be < 1.5e-4");
+  require(ex2_fma(-127.0f) == 0.0f && ex2_fma(-3.0e38f) == 0.0f && ex2_fma(-INFINITY) == 0.0f,
+          "ex2_fma underflow/masked sentinel must evaluate to exact 0.0f");
+
+  double max_log2_err = 0.0;
+  for (int i = -2400; i <= 1800; ++i) {
+    const float u = static_cast<float>(i) * 0.005f;
+    float l2 = 0.0f, sv = 0.0f;
+    const std::uint8_t code = log_sf_ue4m3(u, l2, sv);
+    require(code <= 0x7Eu, "log_sf_ue4m3 must never emit UE4M3 NaN 0x7F");
+    require(sv == linear::nvfp4::decode_ue4m3(code), "log_sf_ue4m3 sf_val must match decode_ue4m3 bit-for-bit");
+    if (code > 0u) {
+      max_log2_err = std::max(max_log2_err, std::fabs(double(l2) - std::log2(double(sv))));
+    } else {
+      require(l2 == 0.0f && sv == 0.0f, "underflowed log_sf_ue4m3 must return zero");
+    }
+  }
+  require(max_log2_err < 1.0e-3, "log_sf_ue4m3 log2 approximation error must be < 1e-3");
+
+  constexpr int heads = 4, rows = 512, dim = 128, tile = 64, check_q = 32;
+  constexpr float k_log2_6 = 2.58496250072f;
+  constexpr float k_v2_shift = 10.64f, k_v2_tau = 0.75f;
+  static_assert(k_v2_shift + k_v2_tau < 11.3923174f, "shift + rescale_tau must stay below log2(448*6)");
+
+  Rng rng{0x120A2026ull};
+  std::vector<float> q(std::size_t(heads) * rows * dim), k(q.size()), v(q.size());
+  for (int h = 0; h < heads; ++h) {
+    float kb[dim], vb[dim], cg[dim];
+    for (int d = 0; d < dim; ++d) {
+      kb[d] = (d % 17 == 0) ? float(3.5 * rng.normal()) : float(0.6 * rng.normal());
+      vb[d] = (d % 13 == 0) ? float(2.5 * rng.normal()) : float(0.4 * rng.normal());
+      cg[d] = (d % 29 == 0) ? 3.0f : 1.0f;
+    }
+    for (int r = 0; r < rows; ++r) {
+      const float cl = float((r / 32) % 8) * 0.25f;
+      for (int d = 0; d < dim; ++d) {
+        const std::size_t idx = (std::size_t(h) * rows + r) * dim + d;
+        q[idx] = (float(rng.normal()) + (d < 16 ? cl : 0.f)) * cg[d] * 1.1f;
+        k[idx] = (float(rng.normal()) + (d < 16 ? cl : 0.f)) * cg[d] * 1.1f + kb[d];
+        v[idx] = float(rng.normal()) * (d % 19 == 0 ? 2.2f : 0.8f) + vb[d];
+      }
+    }
+  }
+
+  std::vector<float> v_mean(std::size_t(heads) * dim, 0.f), v_scale(v_mean.size(), 1.f), v_deq(v.size());
+  for (int h = 0; h < heads; ++h) {
+    for (int d = 0; d < dim; ++d) {
+      double s = 0.0, mx = 0.0;
+      for (int r = 0; r < rows; ++r) {
+        const float val = v[(std::size_t(h) * rows + r) * dim + d];
+        s += val;
+        mx = std::max(mx, double(std::fabs(val)));
+      }
+      const float vm = float(s / rows);
+      const float vs2 = float(std::max((mx * 2.0) / (4.0 * 448.0), 1e-12));
+      v_mean[std::size_t(h) * dim + d] = vm;
+      v_scale[std::size_t(h) * dim + d] = vs2;
+      const float inv_vs2 = 1.f / (6.f * vs2);
+      for (int b = 0; b < rows; b += 16) {
+        float vf[16], bmax = 0.f;
+        for (int j = 0; j < 16; ++j) {
+          vf[j] = v[(std::size_t(h) * rows + b + j) * dim + d] - vm;
+          bmax = std::max(bmax, std::fabs(vf[j]));
+        }
+        const std::uint8_t sf = linear::nvfp4::encode_ue4m3(bmax * inv_vs2);
+        const float eff = linear::nvfp4::decode_ue4m3(sf) * vs2;
+        const float inv = eff > 0.f ? 1.f / eff : 0.f;
+        for (int j = 0; j < 16; ++j) {
+          v_deq[(std::size_t(h) * rows + b + j) * dim + d] =
+              linear::nvfp4::decode_e2m1(linear::nvfp4::encode_e2m1(vf[j] * inv)) * eff;
+        }
+      }
+    }
+  }
+
+  const double scale = 1.0 / std::sqrt(double(dim)), log2e = 1.4426950408889634;
+  std::vector<std::vector<float>> scores(std::size_t(heads) * check_q, std::vector<float>(rows));
+  std::vector<double> oracle(std::size_t(heads) * check_q * dim, 0.0);
+  for (int h = 0; h < heads; ++h) {
+    for (int qi = 0; qi < check_q; ++qi) {
+      const int qr = (qi * rows) / check_q;
+      double mx = -1e300;
+      for (int kr = 0; kr < rows; ++kr) {
+        double dot = 0.0;
+        for (int d = 0; d < dim; ++d)
+          dot += double(q[(std::size_t(h) * rows + qr) * dim + d]) * double(k[(std::size_t(h) * rows + kr) * dim + d]);
+        const double s = dot * scale;
+        scores[std::size_t(h) * check_q + qi][kr] = float(s * log2e);
+        mx = std::max(mx, s);
+      }
+      double den = 0.0;
+      std::vector<double> w(rows);
+      for (int kr = 0; kr < rows; ++kr) {
+        w[kr] = std::exp(scores[std::size_t(h) * check_q + qi][kr] / log2e - mx);
+        den += w[kr];
+      }
+      for (int d = 0; d < dim; ++d) {
+        double acc = 0.0;
+        for (int kr = 0; kr < rows; ++kr) acc += w[kr] * double(v[(std::size_t(h) * rows + kr) * dim + d]);
+        oracle[(std::size_t(h) * check_q + qi) * dim + d] = acc / den;
+      }
+    }
+  }
+
+  auto eval_attn = [&](bool v2, float shift, float tau, int& skipped_rescales, int& total_would_up) {
+    std::vector<double> got(oracle.size(), 0.0);
+    skipped_rescales = 0;
+    total_would_up = 0;
+    for (int h = 0; h < heads; ++h) {
+      for (int qi = 0; qi < check_q; ++qi) {
+        const auto& sc = scores[std::size_t(h) * check_q + qi];
+        float m = -INFINITY, l = 0.f, o[dim] = {};
+        const int ntiles = rows / tile;
+        for (int j = 0; j < ntiles; ++j) {
+          const int base = (ntiles - 1 - j) * tile;
+          float bmax[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+          for (int blk = 0; blk < 4; ++blk)
+            for (int kk = 0; kk < 16; ++kk) bmax[blk] = std::max(bmax[blk], sc[base + blk * 16 + kk]);
+          const float top = std::max(std::max(bmax[0], bmax[1]), std::max(bmax[2], bmax[3]));
+          if (top <= m - 11.0f) continue;
+          const bool would_up = top > m;
+          const bool up = top > m + tau;
+          if (would_up) ++total_would_up;
+          if (would_up && !up) ++skipped_rescales;
+          if (up) {
+            const float alpha = std::isinf(m) ? 0.f : std::exp2(m - top);
+            m = top;
+            l *= alpha;
+            for (int d = 0; d < dim; ++d) o[d] *= alpha;
+          }
+          const float ref = shift - m;
+          for (int blk = 0; blk < 4; ++blk) {
+            float p_deq[16];
+            if (!v2) {
+              const std::uint8_t sf = linear::nvfp4::encode_ue4m3(std::exp2(bmax[blk] + ref) * (1.f / 6.f));
+              const float sf_val = linear::nvfp4::decode_ue4m3(sf);
+              const float inv = sf ? (1.f / sf_val) : 0.f;
+              for (int kk = 0; kk < 16; ++kk) {
+                const float p = std::exp2(sc[base + blk * 16 + kk] + ref);
+                l += p;
+                p_deq[kk] = linear::nvfp4::decode_e2m1(linear::nvfp4::encode_e2m1(p * inv)) * sf_val;
+              }
+            } else {
+              float l2_sf = 0.f, sf_val = 0.f;
+              log_sf_ue4m3(bmax[blk] + ref - k_log2_6, l2_sf, sf_val);
+              const float ref_b = ref - l2_sf;
+              float sum_q = 0.f;
+              for (int kk = 0; kk < 16; ++kk) {
+                const float arg = sc[base + blk * 16 + kk] + ref_b;
+                const float qv = (kk & 1) ? ex2_fma(arg) : std::exp2(arg);
+                sum_q += qv;
+                p_deq[kk] = linear::nvfp4::decode_e2m1(linear::nvfp4::encode_e2m1(qv)) * sf_val;
+              }
+              l = std::fma(sum_q, sf_val, l);
+            }
+            for (int d = 0; d < dim; ++d) {
+              float acc = 0.f;
+              for (int kk = 0; kk < 16; ++kk)
+                acc += p_deq[kk] * v_deq[(std::size_t(h) * rows + base + blk * 16 + kk) * dim + d];
+              o[d] += acc;
+            }
+          }
+        }
+        const float inv_l = 1.f / std::max(l, 1e-30f);
+        for (int d = 0; d < dim; ++d)
+          got[(std::size_t(h) * check_q + qi) * dim + d] = double(o[d] * inv_l + v_mean[std::size_t(h) * dim + d]);
+      }
+    }
+    return got;
+  };
+
+  int s1 = 0, w1 = 0, s2 = 0, w2 = 0;
+  const Metrics m_v1 = measure(oracle, eval_attn(false, 10.0f, 0.0f, s1, w1));
+  const Metrics m_v2 = measure(oracle, eval_attn(true, k_v2_shift, k_v2_tau, s2, w2));
+  require(m_v2.sqnr_db >= 22.9, "FP4 Attn v2 SQNR must be >= 22.9 dB vs FP64 oracle");
+  require(m_v2.sqnr_db >= m_v1.sqnr_db,
+          "FP4 Attn v2 (log-domain UE4M3 + shift 10.64 + tau 0.75 + hybrid ex2_fma) must match or beat v1 shift=10.0");
+  require(s2 > 0 && w2 > 0 && (double(s2) / double(w2)) >= 0.15,
+          "FA-4 conditional rescale (tau=0.75) must skip >= 15% of tile rescales");
+}
+
 }
 
 int main() {
@@ -462,5 +676,6 @@ int main() {
     test_safetensors_nvfp4_detection();
     test_mxfp8_and_nvfp4a8_host();
     test_4over6_and_hadamard16();
+    test_fp4_attn_v2_log_scale_and_ex2_oracle();
   });
 }
