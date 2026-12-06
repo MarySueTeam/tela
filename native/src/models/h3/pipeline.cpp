@@ -157,6 +157,7 @@ std::string identity_of(const model::Options& o) {
   else if (o.text_precision == text_encoder::WeightPrecision::w4a8) id += "|text=w4a8";
   else if (o.text_precision == text_encoder::WeightPrecision::nvfp4) id += "|text=nvfp4";
   else if (o.text_precision == text_encoder::WeightPrecision::nvfp4a8) id += "|text=nvfp4a8";
+  else if (o.text_precision == text_encoder::WeightPrecision::bf16) id += "|text=bf16";
   if (o.window_frames != 0) id += "|wf=" + std::to_string(o.window_frames);
   if (o.window_overlap != 0) id += "|wo=" + std::to_string(o.window_overlap);
   if (!o.codec_opsd.ref_mask.empty()) id += "|ref_mask=" + o.codec_opsd.ref_mask.string();

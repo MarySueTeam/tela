@@ -107,8 +107,12 @@ void apply_text_quant(Options& options, std::string_view raw_value, std::string_
     options.has_explicit_text_precision = true;
     options.text_precision = text_encoder::WeightPrecision::nvfp4a8;
     if (!options.has_explicit_text_encoder) options.text_encoder = k_text_nvfp4_file;
+  } else if (type == "bf16") {
+    options.has_explicit_text_precision = true;
+    options.text_precision = text_encoder::WeightPrecision::bf16;
+    if (!options.has_explicit_text_encoder) options.text_encoder = k_text_bf16_file;
   } else {
-    fail("quant", raw_value, "text must be one of auto int8 int4 w4a8 nvfp4 nvfp4a8");
+    fail("quant", raw_value, "text must be one of auto int8 int4 w4a8 nvfp4 nvfp4a8 bf16");
   }
 }
 

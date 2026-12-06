@@ -1,11 +1,14 @@
 #include "check.h"
-#include "models/qwen3vl/qwen3vl.h"
+#include "core/safetensors.h"
 #include "models/common/tokenizer.h"
+#include "models/h3/prompt_format.h"
+#include "models/qwen3vl/qwen3vl.h"
 #include "models/qwen3vl/qwen3vl_tokens.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -13,20 +16,24 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 
+using namespace h3;
 using namespace h3::text_encoder;
+namespace pf = h3::model::prompt_format;
+namespace fs = std::filesystem;
 
-std::string read_text(const std::filesystem::path& path) {
+std::string read_text(const fs::path& path) {
   std::ifstream in(path);
   check::require(bool(in), "missing " + path.string());
   return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
 std::uint32_t ulp_distance(float a, float b) {
-  if (a == b) return 0;  // treats +0.0f and -0.0f as equal
+  if (a == b) return 0;
   std::int32_t ia = 0, ib = 0;
   std::memcpy(&ia, &a, sizeof(ia));
   std::memcpy(&ib, &b, sizeof(ib));
@@ -36,7 +43,202 @@ std::uint32_t ulp_distance(float a, float b) {
   return std::uint32_t(d < 0 ? -d : d);
 }
 
-void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohmann::json& ref, const std::string& prompt) {
+void write_synthetic_qwen(const fs::path& file, const std::string& lm_prefix, const std::string& vis_prefix,
+                          int layers_n, int vocab_n, int hidden_n, int q_heads_n, int kv_heads_n, int head_dim_n,
+                          int ffn_n, bool qk_norm, bool qkv_bias, bool final_norm, Dtype w_dtype, int vis_blocks_n,
+                          int vis_hidden_n, int vis_ffn_n, bool vis_linear_fc1) {
+  const std::size_t max_bytes =
+      std::max<std::size_t>({std::size_t(vocab_n) * hidden_n * 2, std::size_t(ffn_n) * hidden_n * 2,
+                             std::size_t(q_heads_n) * head_dim_n * hidden_n * 2,
+                             std::size_t(vis_hidden_n) * 3 * 2 * 16 * 16 * 2,
+                             std::size_t(vis_hidden_n) * 4 * vis_hidden_n * 4 * 2, std::size_t(2304) * vis_hidden_n * 2,
+                             64});
+  std::vector<std::byte> zeros(max_bytes, std::byte{0});
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  auto add = [&](const std::string& name, Dtype dt, std::vector<std::int64_t> shape) {
+    std::size_t elem_b = (dt == Dtype::bf16 || dt == Dtype::f16) ? 2 : (dt == Dtype::f32 ? 4 : 1);
+    std::size_t bytes = elem_b;
+    for (std::int64_t d : shape) bytes *= std::size_t(d);
+    tensors.push_back({name, {dt, std::move(shape), zeros.data(), bytes}});
+  };
+
+  add(lm_prefix + "embed_tokens.weight", Dtype::bf16, {vocab_n, hidden_n});
+  if (final_norm) add(lm_prefix + "norm.weight", Dtype::bf16, {hidden_n});
+  const int q_dim = q_heads_n * head_dim_n;
+  const int kv_dim = kv_heads_n * head_dim_n;
+  for (int l = 0; l < layers_n; ++l) {
+    const std::string p = lm_prefix + "layers." + std::to_string(l) + ".";
+    add(p + "input_layernorm.weight", Dtype::bf16, {hidden_n});
+    add(p + "post_attention_layernorm.weight", Dtype::bf16, {hidden_n});
+    if (l == 0) {
+      add(p + "self_attn.q_proj.weight", w_dtype, {q_dim, hidden_n});
+      add(p + "self_attn.k_proj.weight", w_dtype, {kv_dim, hidden_n});
+      add(p + "self_attn.v_proj.weight", w_dtype, {kv_dim, hidden_n});
+      add(p + "self_attn.o_proj.weight", w_dtype, {hidden_n, q_dim});
+      add(p + "mlp.gate_proj.weight", w_dtype, {ffn_n, hidden_n});
+      if (qk_norm) {
+        add(p + "self_attn.q_norm.weight", Dtype::bf16, {head_dim_n});
+        add(p + "self_attn.k_norm.weight", Dtype::bf16, {head_dim_n});
+      }
+      if (qkv_bias) {
+        add(p + "self_attn.q_proj.bias", Dtype::bf16, {q_dim});
+        add(p + "self_attn.k_proj.bias", Dtype::bf16, {kv_dim});
+        add(p + "self_attn.v_proj.bias", Dtype::bf16, {kv_dim});
+      }
+    }
+  }
+  if (vis_blocks_n > 0) {
+    add(vis_prefix + "patch_embed.proj.weight", Dtype::bf16, {vis_hidden_n, 3, 2, 16, 16});
+    add(vis_prefix + "pos_embed.weight", Dtype::bf16, {2304, vis_hidden_n});
+    for (int b = 0; b < vis_blocks_n; ++b) {
+      const std::string bp = vis_prefix + "blocks." + std::to_string(b) + ".";
+      add(bp + "attn.qkv.weight", Dtype::bf16, {3 * vis_hidden_n, vis_hidden_n});
+      if (b == 0) {
+        if (vis_linear_fc1) add(bp + "mlp.linear_fc1.weight", Dtype::bf16, {vis_ffn_n, vis_hidden_n});
+        else add(bp + "mlp.gate_proj.weight", Dtype::bf16, {vis_ffn_n, vis_hidden_n});
+      }
+    }
+    if (vis_linear_fc1) {
+      const int mcols = vis_hidden_n * 4;
+      add(vis_prefix + "merger.linear_fc1.weight", Dtype::bf16, {mcols, mcols});
+      for (int k = 0; k < 3; ++k) {
+        add(vis_prefix + "deepstack_merger_list." + std::to_string(k) + ".linear_fc1.weight", Dtype::bf16,
+            {mcols, mcols});
+      }
+    }
+  }
+  write_safetensors(file, tensors);
+}
+
+void check_config_load_and_mrope() {
+  const check::ScratchDir tmp("te_config_load");
+
+  {
+    const fs::path p = tmp.dir / "qwen3vl_4b.safetensors";
+    write_synthetic_qwen(p, "model.language_model.", "model.visual.", 36, 4, 2560, 32, 8, 128, 9728, true, false, true,
+                         Dtype::i8, 24, 1024, 4096, true);
+    const Safetensors st(p);
+    check::require(is_qwen3vl_checkpoint(st) && !is_bf16_checkpoint(st), "4B int8 checkpoint detection");
+    const Config cfg = Config::load(st);
+    check::require(cfg.key_prefix == KeyPrefix::model_language_model && cfg.layers == 36 && cfg.hidden == 2560 &&
+                       cfg.q_heads == 32 && cfg.kv_heads == 8 && cfg.head_dim == 128 && cfg.ffn == 9728 &&
+                       cfg.has_qk_norm && !cfg.has_qkv_bias && cfg.has_final_norm && cfg.mrope_interleaved &&
+                       cfg.rope_theta == 5e6f && cfg.vision_blocks == 24 && cfg.vision_hidden == 1024 &&
+                       cfg.vision_heads == 16 && cfg.vision_head_dim == 64 && cfg.vision_ffn == 4096 &&
+                       cfg.deepstack_count == 3 && cfg.deepstack_blocks[0] == 5 && cfg.deepstack_blocks[1] == 11 &&
+                       cfg.deepstack_blocks[2] == 17,
+                   "Qwen3-VL-4B Config::load mismatch");
+  }
+
+  {
+    const fs::path p = tmp.dir / "qwen3vl_8b.safetensors";
+    write_synthetic_qwen(p, "model.", "model.visual.", 36, 4, 4096, 32, 8, 128, 12288, true, false, true, Dtype::bf16,
+                         27, 1152, 4304, true);
+    const Safetensors st(p);
+    check::require(is_qwen3vl_checkpoint(st) && is_bf16_checkpoint(st), "8B bf16 checkpoint detection");
+    const Config cfg = Config::load(st);
+    check::require(cfg.key_prefix == KeyPrefix::model && cfg.visual_root() == "model.visual." && cfg.hidden == 4096 &&
+                       cfg.ffn == 12288 && cfg.vision_blocks == 27 && cfg.vision_hidden == 1152 &&
+                       cfg.vision_head_dim == 72 && cfg.deepstack_blocks[0] == 8 && cfg.deepstack_blocks[1] == 16 &&
+                       cfg.deepstack_blocks[2] == 24,
+                   "Qwen3-VL-8B Config::load mismatch");
+  }
+
+  {
+    const fs::path sub = tmp.dir / "qwen25vl_7b";
+    fs::create_directories(sub);
+    const fs::path p = sub / "model.safetensors";
+    write_synthetic_qwen(p, "model.", "visual.", 28, 4, 3584, 28, 4, 128, 18944, false, true, true, Dtype::bf16, 32,
+                         1280, 3420, false);
+    {
+      const Safetensors st(p);
+      const Config cfg = Config::load(st);
+      check::require(cfg.hidden == 3584 && cfg.layers == 28 && cfg.q_heads == 28 && cfg.kv_heads == 4 &&
+                         cfg.ffn == 18944 && !cfg.has_qk_norm && cfg.has_qkv_bias && cfg.has_final_norm &&
+                         !cfg.mrope_interleaved && cfg.rope_theta == 1e6f &&
+                         cfg.mrope_section == std::array<int, 3>{16, 24, 24} && !cfg.has_vision(),
+                     "Qwen2.5-VL-7B header-only Config::load mismatch");
+    }
+    {
+      std::ofstream out(sub / "config.json");
+      out << R"({"hidden_size":3584,"num_attention_heads":28,"num_key_value_heads":4,"rms_norm_eps":2e-6,"rope_theta":2000000.0,"rope_scaling":{"type":"mrope","mrope_section":[16,24,24]}})";
+    }
+    {
+      const Safetensors st(p);
+      const Config cfg = Config::load(st);
+      check::require(std::abs(cfg.rms_eps - 2e-6f) < 1e-10f && cfg.rope_theta == 2e6f && !cfg.mrope_interleaved,
+                     "config.json override mismatch");
+    }
+    {
+      std::ofstream out(sub / "config.json");
+      out << R"({"hidden_size":3584,"num_attention_heads":32,"num_key_value_heads":4})";
+    }
+    check::require(!check::error_of([&] { (void)Config::load(Safetensors(p)); }).empty(),
+                   "config.json head count mismatch must fail fast");
+  }
+
+  {
+    const fs::path bad_hd = tmp.dir / "bad_head_dim.safetensors";
+    write_synthetic_qwen(bad_hd, "model.", "visual.", 2, 4, 512, 8, 2, 64, 1024, true, false, false, Dtype::bf16, 0, 0,
+                         0, false);
+    check::require(!check::error_of([&] { (void)Config::load(Safetensors(bad_hd)); }).empty(),
+                   "head_dim=64 must fail fast");
+
+    const fs::path bad_gqa = tmp.dir / "bad_gqa.safetensors";
+    write_synthetic_qwen(bad_gqa, "model.", "visual.", 2, 4, 512, 7, 3, 128, 1024, true, false, false, Dtype::bf16, 0, 0,
+                         0, false);
+    check::require(!check::error_of([&] { (void)Config::load(Safetensors(bad_gqa)); }).empty(),
+                   "non-divisible GQA 7/3 must fail fast");
+
+    const fs::path bad_hid = tmp.dir / "bad_hidden.safetensors";
+    write_synthetic_qwen(bad_hid, "model.", "visual.", 2, 4, 384, 4, 2, 128, 1024, true, false, false, Dtype::bf16, 0, 0,
+                         0, false);
+    check::require(!check::error_of([&] { (void)Config::load(Safetensors(bad_hid)); }).empty(),
+                   "hidden%256!=0 must fail fast");
+  }
+
+  {
+    Config q25{};
+    q25.hidden = 3584;
+    q25.head_dim = 128;
+    q25.rope_theta = 1e6f;
+    q25.mrope_section = {16, 24, 24};
+    q25.mrope_interleaved = false;
+
+    const std::vector<float> pos3d = {
+        2.f, 5.f, 9.f,
+        3.f, 7.f, 11.f,
+        4.f, 8.f, 13.f,
+    };
+    const std::vector<float2> got = rope(pos3d, 3, q25);
+    check::require(got.size() == 3 * 64, "contiguous MRoPE output size mismatch");
+    for (int r = 0; r < 3; ++r) {
+      for (int j = 0; j < 64; ++j) {
+        const float inv = 1.0f / std::pow(1e6f, float(2 * j) / 128.0f);
+        const float p = (j < 16) ? pos3d[r] : (j < 40) ? pos3d[3 + r] : pos3d[6 + r];
+        const double ang = double(inv * p);
+        const float wc = float(std::cos(ang)), ws = float(std::sin(ang));
+        check::require(ulp_distance(got[std::size_t(r) * 64 + j].x, wc) <= 1 &&
+                           ulp_distance(got[std::size_t(r) * 64 + j].y, ws) <= 1,
+                       "Qwen2.5-VL contiguous MRoPE mismatch");
+      }
+    }
+
+    Config q3 = Config::qwen3vl_32b();
+    q3.rope_theta = 1e6f;
+    const std::vector<float> pos1d = {0.f, 1.f, 2.f, 0.f, 1.f, 2.f, 0.f, 1.f, 2.f};
+    const auto r_contig = rope(pos1d, 3, q25);
+    const auto r_inter = rope(pos1d, 3, q3);
+    for (std::size_t i = 0; i < r_contig.size(); ++i) {
+      check::require(r_contig[i].x == r_inter[i].x && r_contig[i].y == r_inter[i].y,
+                     "1D RoPE must be identical in contiguous and interleaved modes");
+    }
+    std::printf("text_encoder_tokens: Config::load (4B/8B/Qwen2.5-VL-7B/config.json/fail-fast) + contiguous MRoPE ok\n");
+  }
+}
+
+void check_crush_case(const Tokenizer& tok, const Config& cfg, const std::string& name, const nlohmann::json& ref,
+                      const std::string& prompt) {
   const auto sheet_hw = ref.at("sheet_hw").get<std::vector<int>>();
   const auto guide_hw = ref.at("guide_hw").get<std::vector<int>>();
   const int guide_frames = ref.at("guide_frames").get<int>();
@@ -45,8 +247,8 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
   Clip clip{.prompt = prompt, .videos = {{.frames = {}, .has_soundtrack = true}}};
   for (int i = 0; i < guide_frames; ++i) clip.videos[0].frames.push_back(Picture{nullptr, guide_hw[0], guide_hw[1]});
 
-  const Tokens prefix = present(tok, sheet);
-  const Tokens tail = present(tok, clip, int(prefix.ids.size()), prefix.next);
+  const Tokens prefix = pf::format_sheets(tok, sheet, cfg);
+  const Tokens tail = pf::format_clip(tok, clip, cfg, int(prefix.ids.size()), prefix.next);
 
   const int ref_prefix_rows = ref.at("prefix_rows").get<int>();
   const int ref_seq_len = ref.at("seq_len").get<int>();
@@ -96,11 +298,9 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
     }
   }
 
-  // Check rope(): 63/64 pairs must match within 1 FP32 ULP; pair 19 differs by 1 ULP in inv_freq (glibc powf rounds
-  // 5e6^(38/128) to 97.4443665 vs PyTorch CPU SLEEF's 97.4443588, measured max abs diff 9.54e-7 across crush).
-  const std::vector<float2> p_rope = rope(prefix);
-  const std::vector<float2> t_rope = rope(tail);
-  constexpr int pairs = head_dim / 2;
+  const std::vector<float2> p_rope = rope(prefix, cfg);
+  const std::vector<float2> t_rope = rope(tail, cfg);
+  const int pairs = cfg.head_dim / 2;
   check::require(p_rope.size() == std::size_t(p_rows) * pairs && t_rope.size() == std::size_t(t_rows) * pairs,
                  name + ": rope size mismatch");
 
@@ -120,7 +320,8 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
         const std::uint32_t uc = ulp_distance(got_row[j].x, want[2 * j]);
         const std::uint32_t us = ulp_distance(got_row[j].y, want[2 * j + 1]);
         max_ulp = std::max({max_ulp, uc, us});
-        check::require(uc <= 1 && us <= 1, name + ": rope ULP > 1 at row=" + std::to_string(r) + " pair=" + std::to_string(j));
+        check::require(uc <= 1 && us <= 1,
+                       name + ": rope ULP > 1 at row=" + std::to_string(r) + " pair=" + std::to_string(j));
       }
     }
   }
@@ -128,18 +329,25 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
               name.c_str(), ref_seq_len, p_rows, t_rows, got_vision.size(), max_ulp, max_abs_19);
 }
 
-}  // namespace
+}
 
 int main() {
   return check::run("text_encoder_tokens", [] {
-    const Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), h3_added_tokens());
+    check_config_load_and_mrope();
+
+    const Config cfg = Config::qwen3vl_32b();
+    const Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), pf::added_tokens());
+    const std::int32_t vis_start = tok.special_id("<|vision_start|>");
+    const std::int32_t vis_end = tok.special_id("<|vision_end|>");
+    check::require(vis_start == 151652 && vis_end == 151653, "vision special_id roundtrip mismatch");
+
     {
       const Clip rc{
           .prompt = "Replace subject in <Video 1> with <Picture 1> and <Picture 2>.",
           .prefix_segments = {"<Video 1>: ", "<0.2 seconds>", "<1.2 seconds>", "<2.2 seconds>", "<3.2 seconds>",
                               "<Picture 1>: ", "<Picture 2>: "},
       };
-      const Tokens got = present(tok, rc, 0, 0.f);
+      const Tokens got = pf::format_clip(tok, rc, cfg, 0, 0.f);
       std::vector<std::int32_t> want_ids;
       auto push = [&](std::string_view s) {
         const auto ids = tok.encode(s);
@@ -159,7 +367,7 @@ int main() {
       check::require(got.next == float(rows), "prefix_segments next position mismatch");
       std::printf("text_encoder_tokens: prefix_segments 1D MRoPE ok\n");
     }
-    const Tokens no_audio = present(tok, Clip{.prompt = R"(a \(test\) prompt)"}, 10, 5.0f);
+    const Tokens no_audio = pf::format_clip(tok, Clip{.prompt = R"(a \(test\) prompt)"}, cfg, 10, 5.0f);
     const std::vector<std::int32_t> want_no_audio = tok.encode("a (test) prompt");
     check::require(no_audio.ids == want_no_audio, "has_soundtrack=false or escaped parens mismatch");
     check::require(no_audio.grids.empty() && no_audio.vision.empty(), "empty guide should have no vision spans");
@@ -170,27 +378,29 @@ int main() {
     }
 
     {
-      const Picture p1{nullptr, 128, 96};   // 8x6 patches -> 4x3 = 12 merged vision rows, len_max = 4
-      const Picture p2{nullptr, 64, 160};   // 4x10 patches -> 2x5 = 10 merged vision rows, len_max = 5
-      const Picture p3{nullptr, 96, 96};    // 6x6 patches -> 3x3 = 9 merged vision rows, len_max = 3
+      const Picture p1{nullptr, 128, 96};
+      const Picture p2{nullptr, 64, 160};
+      const Picture p3{nullptr, 96, 96};
       const Picture one_arr[] = {p1};
-      const Tokens t_single_ref = present(tok, p1);
-      const Tokens t_single_span = present(tok, std::span(one_arr));
+      const Tokens t_single_ref = pf::format_sheets(tok, p1, cfg);
+      const Tokens t_single_span = pf::format_sheets(tok, std::span(one_arr), cfg);
       check::require(t_single_ref.ids == t_single_span.ids && t_single_ref.tags == t_single_span.tags &&
-                         t_single_ref.vision == t_single_span.vision && t_single_ref.positions == t_single_span.positions &&
-                         t_single_ref.next == t_single_span.next,
+                         t_single_ref.vision == t_single_span.vision &&
+                         t_single_ref.positions == t_single_span.positions && t_single_ref.next == t_single_span.next,
                      "1-picture span overload must match single-picture overload bit-for-bit");
 
       const Picture sheets[] = {p1, p2, p3};
-      const Tokens pre = present(tok, std::span(sheets));
+      const Tokens pre = pf::format_sheets(tok, std::span(sheets), cfg);
       Clip clip{.prompt = "Blend <Picture 1>, <Picture 2>, and <Picture 3>.",
                 .videos = {{.frames = {Picture{nullptr, 64, 64}, Picture{nullptr, 64, 64}}, .has_soundtrack = true}}};
-      const Tokens tail = present(tok, clip, int(pre.ids.size()), pre.next);
+      const Tokens tail = pf::format_clip(tok, clip, cfg, int(pre.ids.size()), pre.next);
 
       std::vector<std::int32_t> want_ids;
       std::vector<std::uint8_t> want_tags;
       std::vector<std::int32_t> want_vision;
-      struct SpanRef { int start, count, gh, gw; };
+      struct SpanRef {
+        int start, count, gh, gw;
+      };
       std::vector<SpanRef> all_spans;
       const auto push_text = [&](const std::string& s) {
         const auto ids = tok.encode(s);
@@ -198,32 +408,37 @@ int main() {
         want_tags.insert(want_tags.end(), ids.size(), 1);
       };
       const auto push_vis = [&](int h, int w) {
-        const int gh = h / patch, gw = w / patch, cnt = (gh / merge) * (gw / merge);
-        want_ids.push_back(vision_start);
+        const int gh = h / cfg.patch_size, gw = w / cfg.patch_size;
+        const int cnt = (gh / cfg.spatial_merge) * (gw / cfg.spatial_merge);
+        want_ids.push_back(vis_start);
         want_tags.push_back(0);
         const int start = int(want_ids.size());
         want_ids.resize(std::size_t(start) + cnt, 0);
         want_tags.resize(std::size_t(start) + cnt, 0);
         for (int k = 0; k < cnt; ++k) want_vision.push_back(start + k);
         all_spans.push_back({start, cnt, gh, gw});
-        want_ids.push_back(vision_end);
+        want_ids.push_back(vis_end);
         want_tags.push_back(0);
       };
-      push_text("<Picture 1>: "); push_vis(p1.h, p1.w);
-      push_text("<Picture 2>: "); push_vis(p2.h, p2.w);
-      push_text("<Picture 3>: "); push_vis(p3.h, p3.w);
+      push_text("<Picture 1>: ");
+      push_vis(p1.h, p1.w);
+      push_text("<Picture 2>: ");
+      push_vis(p2.h, p2.w);
+      push_text("<Picture 3>: ");
+      push_vis(p3.h, p3.w);
       const int want_pre_rows = int(want_ids.size());
       check::require(int(pre.ids.size()) == want_pre_rows, "3-picture prefix row count mismatch");
       check::require(pre.ids == want_ids, "3-picture prefix token ids mismatch");
       check::require(pre.tags == want_tags, "3-picture prefix tags mismatch");
       check::require(pre.vision == want_vision, "3-picture prefix vision indices mismatch");
-      check::require(pre.grids.size() == 3 && pre.grids[0].h == 8 && pre.grids[0].w == 6 &&
-                         pre.grids[1].h == 4 && pre.grids[1].w == 10 && pre.grids[2].h == 6 && pre.grids[2].w == 6,
+      check::require(pre.grids.size() == 3 && pre.grids[0].h == 8 && pre.grids[0].w == 6 && pre.grids[1].h == 4 &&
+                         pre.grids[1].w == 10 && pre.grids[2].h == 6 && pre.grids[2].w == 6,
                      "3-picture prefix grids mismatch");
 
       push_text("<Audio 1>: ");
       push_text("<Video 1>: ");
-      push_text("<0.2 seconds>"); push_vis(64, 64);
+      push_text("<0.2 seconds>");
+      push_vis(64, 64);
       push_text(clip.prompt);
       const int total_rows = int(want_ids.size());
       std::vector<std::int32_t> got_ids = pre.ids;
@@ -240,7 +455,7 @@ int main() {
         const int start_next = len_max + sp.start;
         for (int r = end; r < total_rows; ++r)
           ref_pos[0][r] = ref_pos[1][r] = ref_pos[2][r] = float(start_next + (r - end) + offset);
-        const int mh = sp.gh / merge, mw = sp.gw / merge;
+        const int mh = sp.gh / cfg.spatial_merge, mw = sp.gw / cfg.spatial_merge;
         for (int r = 0; r < mh; ++r) {
           for (int c = 0; c < mw; ++c) {
             const int idx = sp.start + r * mw + c;
@@ -255,7 +470,8 @@ int main() {
       for (int axis = 0; axis < 3; ++axis) {
         for (int r = 0; r < want_pre_rows; ++r)
           check::require(pre.positions[std::size_t(axis) * want_pre_rows + r] == ref_pos[axis][r],
-                         "3-picture prefix MRoPE mismatch at axis=" + std::to_string(axis) + " row=" + std::to_string(r));
+                         "3-picture prefix MRoPE mismatch at axis=" + std::to_string(axis) +
+                             " row=" + std::to_string(r));
         for (int r = 0; r < t_rows; ++r)
           check::require(tail.positions[std::size_t(axis) * t_rows + r] == ref_pos[axis][want_pre_rows + r],
                          "3-picture clip MRoPE mismatch at axis=" + std::to_string(axis) + " row=" + std::to_string(r));
@@ -266,24 +482,27 @@ int main() {
 
     {
       const Picture sheet{nullptr, 128, 96};
-      const Tokens pre = present(tok, sheet);
+      const Tokens pre = pf::format_sheets(tok, sheet, cfg);
       Clip mv{
           .prompt = "Combine <Picture 1>, <Video 1>, <Video 2>, and <Video 3>.",
-          .videos = {
-              {.frames = {Picture{nullptr, 96, 64}, Picture{nullptr, 96, 64}, Picture{nullptr, 96, 64},
-                          Picture{nullptr, 96, 64}, Picture{nullptr, 96, 64}},
-               .has_soundtrack = true},
-              {.frames = {Picture{nullptr, 64, 128}, Picture{nullptr, 64, 128}, Picture{nullptr, 64, 128}},
-               .has_soundtrack = false},
-              {.frames = {Picture{nullptr, 64, 64}, Picture{nullptr, 64, 64}}, .has_soundtrack = true},
-          },
+          .videos =
+              {
+                  {.frames = {Picture{nullptr, 96, 64}, Picture{nullptr, 96, 64}, Picture{nullptr, 96, 64},
+                              Picture{nullptr, 96, 64}, Picture{nullptr, 96, 64}},
+                   .has_soundtrack = true},
+                  {.frames = {Picture{nullptr, 64, 128}, Picture{nullptr, 64, 128}, Picture{nullptr, 64, 128}},
+                   .has_soundtrack = false},
+                  {.frames = {Picture{nullptr, 64, 64}, Picture{nullptr, 64, 64}}, .has_soundtrack = true},
+              },
           .standalone_audio_count = 1,
       };
-      const Tokens tail = present(tok, mv, int(pre.ids.size()), pre.next);
+      const Tokens tail = pf::format_clip(tok, mv, cfg, int(pre.ids.size()), pre.next);
 
       std::vector<std::int32_t> want_ids;
       std::vector<std::uint8_t> want_tags;
-      struct SpanRef { int start, count, gh, gw; };
+      struct SpanRef {
+        int start, count, gh, gw;
+      };
       std::vector<SpanRef> spans;
       const auto push_text = [&](std::string_view s) {
         const auto ids = tok.encode(s);
@@ -291,28 +510,36 @@ int main() {
         want_tags.insert(want_tags.end(), ids.size(), 1);
       };
       const auto push_vis = [&](int h, int w) {
-        const int gh = h / patch, gw = w / patch, cnt = (gh / merge) * (gw / merge);
-        want_ids.push_back(vision_start);
+        const int gh = h / cfg.patch_size, gw = w / cfg.patch_size;
+        const int cnt = (gh / cfg.spatial_merge) * (gw / cfg.spatial_merge);
+        want_ids.push_back(vis_start);
         want_tags.push_back(0);
         const int start = int(want_ids.size());
         want_ids.resize(std::size_t(start) + cnt, 0);
         want_tags.resize(std::size_t(start) + cnt, 0);
         spans.push_back({start, cnt, gh, gw});
-        want_ids.push_back(vision_end);
+        want_ids.push_back(vis_end);
         want_tags.push_back(0);
       };
-      push_text("<Picture 1>: "); push_vis(128, 96);
+      push_text("<Picture 1>: ");
+      push_vis(128, 96);
       push_text("<Audio 1>: ");
       push_text("<Video 1>: ");
-      push_text("<0.2 seconds>"); push_vis(96, 64);
-      push_text("<1.2 seconds>"); push_vis(96, 64);
-      push_text("<2.0 seconds>"); push_vis(96, 64);
+      push_text("<0.2 seconds>");
+      push_vis(96, 64);
+      push_text("<1.2 seconds>");
+      push_vis(96, 64);
+      push_text("<2.0 seconds>");
+      push_vis(96, 64);
       push_text("<Video 2>: ");
-      push_text("<0.2 seconds>"); push_vis(64, 128);
-      push_text("<1.0 seconds>"); push_vis(64, 128);
+      push_text("<0.2 seconds>");
+      push_vis(64, 128);
+      push_text("<1.0 seconds>");
+      push_vis(64, 128);
       push_text("<Audio 2>: ");
       push_text("<Video 3>: ");
-      push_text("<0.2 seconds>"); push_vis(64, 64);
+      push_text("<0.2 seconds>");
+      push_vis(64, 64);
       push_text("<Audio 3>: ");
       push_text(mv.prompt);
 
@@ -322,12 +549,9 @@ int main() {
       got_tags.insert(got_tags.end(), tail.tags.begin(), tail.tags.end());
       check::require(got_ids == want_ids, "3-video mixed-res + odd-frame + standalone audio token ids mismatch");
       check::require(got_tags == want_tags, "3-video tags mismatch");
-      check::require(tail.grids.size() == 6 &&
-                         tail.grids[0].h == 6 && tail.grids[0].w == 4 &&
-                         tail.grids[2].h == 6 && tail.grids[2].w == 4 &&
-                         tail.grids[3].h == 4 && tail.grids[3].w == 8 &&
-                         tail.grids[4].h == 4 && tail.grids[4].w == 8 &&
-                         tail.grids[5].h == 4 && tail.grids[5].w == 4,
+      check::require(tail.grids.size() == 6 && tail.grids[0].h == 6 && tail.grids[0].w == 4 && tail.grids[2].h == 6 &&
+                         tail.grids[2].w == 4 && tail.grids[3].h == 4 && tail.grids[3].w == 8 && tail.grids[4].h == 4 &&
+                         tail.grids[4].w == 8 && tail.grids[5].h == 4 && tail.grids[5].w == 4,
                      "3-video mixed-res independent odd-frame grids mismatch");
 
       const int total_rows = int(want_ids.size());
@@ -343,7 +567,7 @@ int main() {
         const int start_next = len_max + sp.start;
         for (int r = end; r < total_rows; ++r)
           ref_pos[0][r] = ref_pos[1][r] = ref_pos[2][r] = float(start_next + (r - end) + offset);
-        const int mh = sp.gh / merge, mw = sp.gw / merge;
+        const int mh = sp.gh / cfg.spatial_merge, mw = sp.gw / cfg.spatial_merge;
         for (int r = 0; r < mh; ++r) {
           for (int c = 0; c < mw; ++c) {
             const int idx = sp.start + r * mw + c;
@@ -359,18 +583,19 @@ int main() {
           check::require(tail.positions[std::size_t(axis) * t_rows + r] == ref_pos[axis][pre_rows + r],
                          "3-video MRoPE mismatch at axis=" + std::to_string(axis) + " row=" + std::to_string(r));
       }
-      std::printf("multi-video tokens: 3 mixed-res odd-frame videos + standalone audio (%d rows), exact ids/grids/MRoPE ok\n",
-                  total_rows);
+      std::printf(
+          "multi-video tokens: 3 mixed-res odd-frame videos + standalone audio (%d rows), exact ids/grids/MRoPE ok\n",
+          total_rows);
     }
 
     const auto prompt_path = check::repo("eval/clips/crush-prompt.txt");
     const auto goldens_path = check::repo("results/R3-TE/tokens-goldens.json");
-    if (!std::filesystem::exists(prompt_path)) throw check::Skip{"missing " + prompt_path.string()};
-    if (!std::filesystem::exists(goldens_path)) throw check::Skip{"missing " + goldens_path.string()};
+    if (!fs::exists(prompt_path)) throw check::Skip{"missing " + prompt_path.string()};
+    if (!fs::exists(goldens_path)) throw check::Skip{"missing " + goldens_path.string()};
     const std::string crush_prompt = read_text(prompt_path);
     const auto goldens = nlohmann::json::parse(read_text(goldens_path));
     for (const char* name : {"crush-05mp", "crush-092mp"}) {
-      check_crush_case(tok, name, goldens.at(name), crush_prompt);
+      check_crush_case(tok, cfg, name, goldens.at(name), crush_prompt);
     }
   });
 }

@@ -66,9 +66,10 @@ void write_probe_ckpt(const fs::path& file, ProbeKind kind) {
 }
 
 void test_nvfp4_layout() {
-  const std::size_t int8_slot = te::layer_slot_bytes(te::WeightPrecision::int8);
-  const std::size_t nvfp4_slot = te::layer_slot_bytes(te::WeightPrecision::nvfp4);
-  const std::size_t nvfp4a8_slot = te::layer_slot_bytes(te::WeightPrecision::nvfp4a8);
+  const te::Config cfg = te::Config::qwen3vl_32b();
+  const std::size_t int8_slot = te::layer_slot_bytes(te::WeightPrecision::int8, cfg);
+  const std::size_t nvfp4_slot = te::layer_slot_bytes(te::WeightPrecision::nvfp4, cfg);
+  const std::size_t nvfp4a8_slot = te::layer_slot_bytes(te::WeightPrecision::nvfp4a8, cfg);
   require(nvfp4_slot == nvfp4a8_slot, "nvfp4 and nvfp4a8 must share identical weight slot layout");
   require(nvfp4_slot > 0 && nvfp4_slot < int8_slot, "nvfp4 slot must be strictly smaller than int8 slot");
 
@@ -79,18 +80,18 @@ void test_nvfp4_layout() {
            round_up(sizeof(float), k_align);
   };
   const std::size_t expected_slot =
-      proj_bytes(te::qkv_rows, te::hidden) + proj_bytes(te::hidden, te::q_heads * te::head_dim) +
-      proj_bytes(2 * te::ffn, te::hidden) + proj_bytes(te::hidden, te::ffn) +
-      round_up(std::size_t(te::hidden) * 2, k_align) + round_up(std::size_t(te::hidden) * 2, k_align) +
-      round_up(std::size_t(te::head_dim) * 2, k_align) + std::size_t(te::head_dim) * 2;
+      proj_bytes(cfg.qkv_rows(), cfg.hidden) + proj_bytes(cfg.hidden, cfg.q_dim()) +
+      proj_bytes(2 * cfg.ffn, cfg.hidden) + proj_bytes(cfg.hidden, cfg.ffn) +
+      round_up(std::size_t(cfg.hidden) * 2, k_align) + round_up(std::size_t(cfg.hidden) * 2, k_align) +
+      round_up(std::size_t(cfg.head_dim) * 2, k_align) + std::size_t(cfg.head_dim) * 2;
   require(nvfp4_slot == expected_slot, "Placer nvfp4 slot bytes mismatch");
 
   alignas(256) std::byte dummy_base[256]{};
-  const te::LayerNvfp4 l = te::layer_nvfp4_at(dummy_base, linear::nvfp4::k_block_elems, false);
-  require(l.qkv.rows == te::qkv_rows && l.qkv.cols == te::hidden, "qkv shape");
-  require(l.o.rows == te::hidden && l.o.cols == te::q_heads * te::head_dim, "o shape");
-  require(l.gate_up.rows == 2 * te::ffn && l.gate_up.cols == te::hidden, "gate_up shape");
-  require(l.down.rows == te::hidden && l.down.cols == te::ffn, "down shape");
+  const te::LayerNvfp4 l = te::layer_nvfp4_at(dummy_base, linear::nvfp4::k_block_elems, false, false, cfg);
+  require(l.qkv.rows == cfg.qkv_rows() && l.qkv.cols == cfg.hidden, "qkv shape");
+  require(l.o.rows == cfg.hidden && l.o.cols == cfg.q_dim(), "o shape");
+  require(l.gate_up.rows == 2 * cfg.ffn && l.gate_up.cols == cfg.hidden, "gate_up shape");
+  require(l.down.rows == cfg.hidden && l.down.cols == cfg.ffn, "down shape");
   require(!l.scales_packed, "scales_packed flag must propagate");
   for (const linear::Weight* w : {&l.qkv, &l.o, &l.gate_up, &l.down}) {
     require(w->hadamard == linear::nvfp4::k_block_elems && w->group_size == linear::nvfp4::k_block_elems,
@@ -100,22 +101,21 @@ void test_nvfp4_layout() {
                 reinterpret_cast<std::uintptr_t>(w->scale) % k_align == 0,
             "nvfp4 pointers must be 256-byte aligned");
   }
-  const auto end_ptr = reinterpret_cast<std::uintptr_t>(l.k_norm) + std::size_t(te::head_dim) * 2;
+  const auto end_ptr = reinterpret_cast<std::uintptr_t>(l.k_norm) + std::size_t(cfg.head_dim) * 2;
   const auto base_ptr = reinterpret_cast<std::uintptr_t>(dummy_base);
   require(end_ptr - base_ptr == nvfp4_slot, "layer_nvfp4_at end offset must match layer_slot_bytes");
   require(l.o.smooth_scale == nullptr && l.down.smooth_scale == nullptr, "native layout has null smooth_scale");
 
-  const std::size_t pre_slot = te::layer_slot_bytes(te::WeightPrecision::nvfp4, 0, 0, false, true);
+  const std::size_t pre_slot = te::layer_slot_bytes(te::WeightPrecision::nvfp4, cfg, 0, 0, false, true);
   const std::size_t expected_pre = round_up(nvfp4_slot, k_align) +
-                                   round_up(std::size_t(te::q_heads * te::head_dim) * 2, k_align) +
-                                   std::size_t(te::ffn) * 2;
+                                   round_up(std::size_t(cfg.q_dim()) * 2, k_align) + std::size_t(cfg.ffn) * 2;
   require(pre_slot == expected_pre, "pre_scale nvfp4 slot bytes mismatch");
-  const te::LayerNvfp4 lp = te::layer_nvfp4_at(dummy_base, 0, true, true);
+  const te::LayerNvfp4 lp = te::layer_nvfp4_at(dummy_base, 0, true, true, cfg);
   require(lp.o.smooth_scale != nullptr && lp.down.smooth_scale != nullptr, "comfy layout populates smooth_scale");
   require(reinterpret_cast<std::uintptr_t>(lp.o.smooth_scale) % k_align == 0 &&
               reinterpret_cast<std::uintptr_t>(lp.down.smooth_scale) % k_align == 0,
           "smooth_scale pointers must be 256-byte aligned");
-  const auto pre_end_ptr = reinterpret_cast<std::uintptr_t>(lp.down.smooth_scale) + std::size_t(te::ffn) * 2;
+  const auto pre_end_ptr = reinterpret_cast<std::uintptr_t>(lp.down.smooth_scale) + std::size_t(cfg.ffn) * 2;
   require(pre_end_ptr - base_ptr == pre_slot, "pre_scale layer_nvfp4_at end offset mismatch");
 
   const std::size_t vram_w4 = te::estimate_vram_bytes(te::WeightPrecision::int4, 512, 0, 0, std::size_t(24) << 30, false);
@@ -158,29 +158,30 @@ void test_checkpoint_detection() {
 
 void test_int8_embed_tokens() {
   constexpr int k_vocab = 6;
-  std::vector<__nv_bfloat16> bf16_tbl(std::size_t(k_vocab) * te::hidden);
-  std::vector<std::int8_t> i8_tbl(std::size_t(k_vocab) * te::hidden);
+  constexpr int k_hidden = te::Config::qwen3vl_32b().hidden;
+  std::vector<__nv_bfloat16> bf16_tbl(std::size_t(k_vocab) * k_hidden);
+  std::vector<std::int8_t> i8_tbl(std::size_t(k_vocab) * k_hidden);
   std::vector<float> scales(k_vocab);
   for (int r = 0; r < k_vocab; ++r) {
-    for (int c = 0; c < te::hidden; ++c) {
+    for (int c = 0; c < k_hidden; ++c) {
       const float v = (r == 0) ? 0.0f : (std::sin(float(r * 131 + c) * 0.017f) * (r == 3 ? 2.5f : 0.08f));
-      bf16_tbl[std::size_t(r) * te::hidden + c] = te::detail::f32_to_bf16(v);
+      bf16_tbl[std::size_t(r) * k_hidden + c] = te::detail::f32_to_bf16(v);
     }
-    scales[r] = te::detail::quant_embed_int8(bf16_tbl.data() + std::size_t(r) * te::hidden,
-                                             i8_tbl.data() + std::size_t(r) * te::hidden, te::hidden);
+    scales[r] = te::detail::quant_embed_int8(bf16_tbl.data() + std::size_t(r) * k_hidden,
+                                             i8_tbl.data() + std::size_t(r) * k_hidden, k_hidden);
   }
 
-  std::vector<__nv_bfloat16> deq_row(te::hidden);
+  std::vector<__nv_bfloat16> deq_row(k_hidden);
   for (int r = 0; r < k_vocab; ++r) {
-    te::detail::dequant_embed_int8(i8_tbl.data() + std::size_t(r) * te::hidden, scales[r], deq_row.data(), te::hidden);
+    te::detail::dequant_embed_int8(i8_tbl.data() + std::size_t(r) * k_hidden, scales[r], deq_row.data(), k_hidden);
     if (r == 0) {
-      for (int c = 0; c < te::hidden; ++c)
+      for (int c = 0; c < k_hidden; ++c)
         require(te::detail::bf16_to_f32(deq_row[c]) == 0.0f, "zero embed row must round-trip exactly");
       continue;
     }
     double dot = 0.0, na = 0.0, nb = 0.0;
-    for (int c = 0; c < te::hidden; ++c) {
-      const double a = te::detail::bf16_to_f32(bf16_tbl[std::size_t(r) * te::hidden + c]);
+    for (int c = 0; c < k_hidden; ++c) {
+      const double a = te::detail::bf16_to_f32(bf16_tbl[std::size_t(r) * k_hidden + c]);
       const double b = te::detail::bf16_to_f32(deq_row[c]);
       dot += a * b;
       na += a * a;
@@ -202,37 +203,37 @@ void test_int8_embed_tokens() {
   using TList = std::vector<std::pair<std::string, TensorView>>;
   write_safetensors(p_bf16,
                     TList{{"model.embed_tokens.weight",
-                           {Dtype::bf16, {k_vocab, te::hidden}, reinterpret_cast<const std::byte*>(bf16_tbl.data()),
+                           {Dtype::bf16, {k_vocab, k_hidden}, reinterpret_cast<const std::byte*>(bf16_tbl.data()),
                             bf16_tbl.size() * sizeof(__nv_bfloat16)}}});
   write_safetensors(p_i8_2d,
                     TList{{"model.embed_tokens.weight",
-                           {Dtype::i8, {k_vocab, te::hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
+                           {Dtype::i8, {k_vocab, k_hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
                             i8_tbl.size()}},
                           {"model.embed_tokens.weight_scale",
                            {Dtype::f32, {k_vocab, 1}, reinterpret_cast<const std::byte*>(scales.data()),
                             scales.size() * sizeof(float)}}});
   write_safetensors(p_i8_1d,
                     TList{{"model.embed_tokens.weight",
-                           {Dtype::i8, {k_vocab, te::hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
+                           {Dtype::i8, {k_vocab, k_hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
                             i8_tbl.size()}},
                           {"model.embed_tokens.weight_scale",
                            {Dtype::f32, {k_vocab}, reinterpret_cast<const std::byte*>(scales.data()),
                             scales.size() * sizeof(float)}}});
   write_safetensors(p_i8_0d,
                     TList{{"model.embed_tokens.weight",
-                           {Dtype::i8, {k_vocab, te::hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
+                           {Dtype::i8, {k_vocab, k_hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
                             i8_tbl.size()}},
                           {"model.embed_tokens.weight_scale",
                            {Dtype::f32, {}, reinterpret_cast<const std::byte*>(&scalar_scale), sizeof(float)}}});
   write_safetensors(p_i8_1s,
                     TList{{"model.embed_tokens.weight",
-                           {Dtype::i8, {k_vocab, te::hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
+                           {Dtype::i8, {k_vocab, k_hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
                             i8_tbl.size()}},
                           {"model.embed_tokens.weight_scale",
                            {Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&scalar_scale), sizeof(float)}}});
   write_safetensors(p_bad,
                     TList{{"model.embed_tokens.weight",
-                           {Dtype::i8, {k_vocab, te::hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
+                           {Dtype::i8, {k_vocab, k_hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
                             i8_tbl.size()}},
                           {"model.embed_tokens.weight_scale",
                            {Dtype::f32, {k_vocab - 1, 1}, reinterpret_cast<const std::byte*>(scales.data()),

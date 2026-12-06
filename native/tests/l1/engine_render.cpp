@@ -126,7 +126,8 @@ int main() {
     std::printf("sound ref=%.3e (bar %.3e) tgt=%.3e (bar %.3e)\n", err_aref, bar_aref, err_atgt, bar_atgt);
     check::require(err_aref <= bar_aref && err_atgt <= bar_atgt, "audio VAE latent exceeded reference error");
 
-    check::require(enc.prompt.tags.size() == 2880 && enc.prompt.states.size() == 2880ull * text_encoder::hidden,
+    check::require(enc.prompt.tags.size() == 2880 &&
+                       enc.prompt.states.size() == 2880ull * text_encoder::Config::qwen3vl_32b().hidden,
                    "unexpected crush-092mp prompt shape: tags=" + std::to_string(enc.prompt.tags.size()));
     for (const __nv_bfloat16 v : enc.prompt.states) check::require(std::isfinite(float(v)), "non-finite prompt state");
     const fs::path data_root = check::data("r3cap/crush-092mp").parent_path().parent_path();

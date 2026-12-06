@@ -9,6 +9,7 @@
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/h3/audio_vae.h"
 #include "models/h3/image_vae.h"
+#include "models/h3/prompt_format.h"
 #include "models/h3/video_vae.h"
 
 #include <algorithm>
@@ -294,8 +295,15 @@ struct Codecs::Impl {
       std::lock_guard<std::mutex> lock(state_mu);
       if (text) return *text;
     }
-    auto loaded = text_encoder::open(paths.text_encoder, tokenizer_dir, paths.text_precision, can_keep_resident());
-    text_encoder::set_vram_budget(*loaded, vram_budget);
+    const text_encoder::OpenOptions opts{
+        .precision = paths.text_precision,
+        .allow_pin = can_keep_resident(),
+        .load_vision = true,
+        .vram_budget_bytes = vram_budget,
+        .added_tokens = model::prompt_format::added_tokens(),
+        .saliency_layers = {24, 40},
+    };
+    auto loaded = text_encoder::open(paths.text_encoder, tokenizer_dir, opts);
     std::lock_guard<std::mutex> lock(state_mu);
     if (!text) text = std::move(loaded);
     return *text;
@@ -543,8 +551,8 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     log("text_encoder", "mode=remake_text_only");
     text_encoder::Encoder& enc = impl_->ensure_text();
     text_encoder::Batch batch =
-        text_encoder::encode(enc, std::span<const text_encoder::Picture>{}, std::span(&clip, 1), std::nullopt,
-                             run_stream, false, picture_label);
+        model::prompt_format::encode(enc, std::span<const text_encoder::Picture>{}, std::span(&clip, 1), std::nullopt,
+                                     run_stream, false, picture_label);
     return Prompt{std::move(batch.prompts[0].states), std::move(batch.prompts[0].tags)};
   }
   std::vector<Impl::PrefixSheet> fitted;
@@ -627,8 +635,8 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     sheet_pics.push_back({fitted[i].rgb.data(), fitted[i].height, fitted[i].width, gazes ? cur_vkeep[i] : std::vector<std::uint8_t>{}});
 
   text_encoder::Encoder& enc = impl_->ensure_text();
-  text_encoder::Batch batch =
-      text_encoder::encode(enc, sheet_pics, std::span(&clip, 1), std::move(cached), run_stream, use_prefix_cache, picture_label);
+  text_encoder::Batch batch = model::prompt_format::encode(enc, sheet_pics, std::span(&clip, 1), std::move(cached),
+                                                           run_stream, use_prefix_cache, picture_label);
   if (use_prefix_cache) {
     impl_->prefix = std::move(batch.prefix);
     impl_->prefix_sheets = std::move(fitted);

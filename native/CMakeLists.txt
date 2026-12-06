@@ -236,6 +236,7 @@ add_library(h3_qwen3vl STATIC
   src/models/qwen3vl/kernels/qwen3vl_kernels.cu
 )
 target_link_libraries(h3_qwen3vl PUBLIC h3_common)
+target_include_directories(h3_qwen3vl SYSTEM PRIVATE third_party)
 h3_apply_warnings(h3_qwen3vl)
 
 set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
@@ -260,6 +261,7 @@ add_library(h3_h3_pipeline STATIC
   src/models/h3/cache.cpp
   src/models/h3/codecs.cpp
   src/models/h3/codecopsd.cpp
+  src/models/h3/prompt_format.cpp
   src/models/h3/pipeline.cpp
 )
 target_link_libraries(h3_h3_pipeline PUBLIC h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_engine_util)
@@ -477,8 +479,8 @@ if(H3_TESTS)
   h3_add_test(cpu plan_make tests/cpu/plan_make.cpp h3_plan h3_engine)
   h3_add_test(cpu plan_ratios tests/cpu/plan_ratios.cpp h3_plan)
   h3_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp h3_qwen3vl h3_engine)
-  h3_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp h3_qwen3vl)
-  h3_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp h3_qwen3vl)
+  h3_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp h3_h3_pipeline h3_qwen3vl)
+  h3_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(cpu text_encoder_w4a8 tests/cpu/text_encoder_w4a8.cpp h3_qwen3vl h3_engine)
   h3_add_test(cpu vae_fit tests/cpu/vae_fit.cpp h3_video_vae)
   h3_add_test(cpu vae_image tests/cpu/vae_image.cpp h3_video_vae h3_engine)
@@ -532,11 +534,12 @@ if(H3_TESTS)
   h3_add_test(l1 model_reuse tests/l1/model_reuse.cpp h3_dit h3_engine)
   h3_add_test(l1 model_sampler tests/l1/model_sampler.cpp h3_dit)
   h3_add_test(l1 plan_cache tests/l1/plan_cache.cu h3_plan)
-  h3_add_test(l1 text_encoder_encode tests/l1/text_encoder_encode.cpp h3_qwen3vl)
+  h3_add_test(l1 text_encoder_bf16_parity tests/l1/text_encoder_bf16_parity.cpp h3_qwen3vl)
+  h3_add_test(l1 text_encoder_encode tests/l1/text_encoder_encode.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(l1 text_encoder_layer tests/l1/text_encoder_layer.cpp h3_qwen3vl)
-  h3_add_test(l1 text_encoder_nvfp4_parity tests/l1/text_encoder_nvfp4_parity.cpp h3_qwen3vl)
+  h3_add_test(l1 text_encoder_nvfp4_parity tests/l1/text_encoder_nvfp4_parity.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(l1 text_encoder_vision tests/l1/text_encoder_vision.cpp h3_qwen3vl)
-  h3_add_test(l1 text_encoder_w4a8_parity tests/l1/text_encoder_w4a8_parity.cpp h3_qwen3vl)
+  h3_add_test(l1 text_encoder_w4a8_parity tests/l1/text_encoder_w4a8_parity.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(l1 text_encoder_weights tests/l1/text_encoder_weights.cpp h3_qwen3vl)
   h3_add_test(l1 vae_decode tests/l1/vae_decode.cpp h3_video_vae)
   h3_add_test(l1 vae_encode tests/l1/vae_encode.cpp h3_video_vae)

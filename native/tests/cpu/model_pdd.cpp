@@ -5,7 +5,7 @@
 #include "kernels/linear/calibrate_int4.h"
 #include "models/h3/dit.h"
 #include "models/common/tokenizer.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/h3/prompt_format.h"
 
 #include <algorithm>
 #include <cmath>
@@ -204,10 +204,11 @@ int main() {
     }
 
     {
-      const text_encoder::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), text_encoder::h3_added_tokens());
+      const auto cfg = text_encoder::Config::qwen3vl_32b();
+      const text_encoder::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), model::prompt_format::added_tokens());
       const text_encoder::Picture pic{nullptr, 512, 512, {}};
-      const text_encoder::Tokens t_video = text_encoder::present(tok, pic);
-      const text_encoder::Tokens t_image = text_encoder::present(tok, pic, "Picture %d: ");
+      const text_encoder::Tokens t_video = model::prompt_format::format_sheets(tok, pic, cfg);
+      const text_encoder::Tokens t_image = model::prompt_format::format_sheets(tok, pic, cfg, "Picture %d: ");
       const std::vector<std::int32_t> want_video = tok.encode("<Picture 1>: ");
       const std::vector<std::int32_t> want_image = tok.encode("Picture 1: ");
       require(want_video != want_image, "video and image picture prefixes must tokenize differently");
