@@ -78,8 +78,7 @@ struct Pipeline {
 
 struct Family {
   const char* name = "";
-  bool (*probe)(const Safetensors& ckpt) = nullptr;
-  ModelSpec (*spec_for)(const Safetensors& ckpt) = nullptr;
+  std::optional<ModelSpec> (*probe)(const Safetensors& ckpt) = nullptr;
   void (*validate)(const Options& opts) = nullptr;
   std::filesystem::path (*find_default_ckpt)(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) = nullptr;
   std::unique_ptr<Pipeline> (*create)() = nullptr;

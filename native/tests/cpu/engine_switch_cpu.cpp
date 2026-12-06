@@ -115,8 +115,10 @@ void test_mock_family_probe_and_spec() {
 
   const engine::Family fam_a{
       .name = "mock_a",
-      .probe = [](const Safetensors& st) { return st.has("mock_a.weight"); },
-      .spec_for = [](const Safetensors&) { return engine::ModelSpec{"mock_a", 24, 16, 16, 0.f, false, false}; },
+      .probe = [](const Safetensors& st) -> std::optional<engine::ModelSpec> {
+        if (!st.has("mock_a.weight")) return std::nullopt;
+        return engine::ModelSpec{"mock_a", 24, 16, 16, 0.f, false, false};
+      },
       .validate = [](const engine::Options& o) {
         for (const std::string& e : o.extra)
           if (e == "bad-opt=1") throw std::runtime_error("mock_a rejected bad_opt");
@@ -126,10 +128,10 @@ void test_mock_family_probe_and_spec() {
       .quantize = nullptr,
   };
   const Safetensors sa(pa), sb(pb);
-  require(fam_a.probe(sa) && !fam_a.probe(sb), "mock family probe discriminates checkpoints");
-  const engine::ModelSpec spec = fam_a.spec_for(sa);
-  require(std::string_view(spec.family) == "mock_a" && spec.total_blocks == 24 && spec.spatial_multiple == 16 &&
-              !spec.supports_video && !spec.supports_audio,
+  const std::optional<engine::ModelSpec> spec_a = fam_a.probe(sa);
+  require(spec_a.has_value() && !fam_a.probe(sb).has_value(), "mock family probe discriminates checkpoints");
+  require(std::string_view(spec_a->family) == "mock_a" && spec_a->total_blocks == 24 && spec_a->spatial_multiple == 16 &&
+              !spec_a->supports_video && !spec_a->supports_audio,
           "ModelSpec carries capability metadata without supports_image");
   fam_a.validate(parse_opts({"cfg=4.0"}));
   require(check::error_of([&] { fam_a.validate(parse_opts({"bad_opt=1"})); }).find("bad_opt") != std::string::npos,

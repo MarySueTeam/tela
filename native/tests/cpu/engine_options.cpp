@@ -1,6 +1,7 @@
 #include "check.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/safetensors.h"
 #include "doctor.h"
 #include "h3/engine.h"
 #include "models/common/quantize.h"
@@ -71,6 +72,15 @@ void write_bmp32(const fs::path& path) {
   std::ofstream out(path, std::ios::binary);
   out.write(reinterpret_cast<const char*>(hdr.data()), hdr.size());
   out.write(reinterpret_cast<const char*>(pixels.data()), pixels.size());
+}
+
+void write_h3_stub(const fs::path& path, bool with_audio = true, std::size_t elems = 4) {
+  std::vector<std::uint16_t> w(elems, 0x3f80);
+  const h3::TensorView tv{h3::Dtype::bf16, {1, static_cast<std::int64_t>(elems)},
+                          reinterpret_cast<const std::byte*>(w.data()), w.size() * 2};
+  std::vector<std::pair<std::string, h3::TensorView>> tensors = {{"blocks.0.attn.qkv_proj.weight", tv}};
+  if (with_audio) tensors.emplace_back("audio_patch_proj.weight", tv);
+  h3::write_safetensors(path, tensors);
 }
 
 }
@@ -405,14 +415,14 @@ int main() {
                {"render", "--ref", "face.PNG:0.5mp", "--ref", "outfit.WebP:0.25mp", "--ref", "bg.jpg:512x512", "--ref",
                 "guide.mp4", "--prompt", "<Picture 1> <Picture 2> <Picture 3>", "-o", "out.mp4"},
                {"no such guide guide.mp4"});
-    expect_cli(h3_bin, {"render", "--ref", "a.png", "--ref", "b.png:700x1000", "-o", "out.mp4"}, {"32"});
+    expect_cli(h3_bin, {"render", "--ref", "a.png", "--ref", "b.png:0x1000", "-o", "out.mp4"}, {"positive"});
     expect_cli(h3_bin, {"render", "--ref", "a.png", "--ref", "b.png:0mp", "-o", "out.mp4"}, {"positive"});
     expect_cli(h3_bin, {"render", "--size", "bad", "-o", "out.mp4"}, {"--size"});
-    expect_cli(h3_bin, {"render", "--size", "700x1000", "-o", "out.mp4"}, {"32"});
+    expect_cli(h3_bin, {"render", "--size", "-100x1000", "-o", "out.mp4"}, {"positive"});
     expect_cli(h3_bin, {"render", "--size", "0mp", "-o", "out.mp4"}, {"positive"});
     expect_cli(h3_bin, {"render", "--size", "-0.5mp", "-o", "out.mp4"}, {"positive"});
-    expect_cli(h3_bin, {"render", "--size", "0x512", "-o", "out.mp4"}, {"32"});
-    expect_cli(h3_bin, {"render", "--ref", "a.png:700x1000", "-o", "out.mp4"}, {"32"});
+    expect_cli(h3_bin, {"render", "--size", "0x512", "-o", "out.mp4"}, {"positive"});
+    expect_cli(h3_bin, {"render", "--ref", "a.png:-5x1000", "-o", "out.mp4"}, {"positive"});
     expect_cli(h3_bin, {"render", "--ref", "a.png:0mp", "-o", "out.mp4"}, {"positive"});
     expect_cli(h3_bin, {"render", "--ref", "a.mp4:512x512", "-o", "out.mp4"}, {"<float>mp"});
     expect_cli(h3_bin, {"render", "--ref", "a.wav:0.5mp", "-o", "out.mp4"}, {"audio"});
@@ -519,11 +529,13 @@ int main() {
                   "--window-rope", "bogus", "-o", (scratch / "out.mp4").string()},
                  {"window-rope"});
       {
-        require(h3_abi_version() == 3u, "h3_abi_version == 3");
+        require(h3_abi_version() == 4u, "h3_abi_version == 4");
         require(h3_inputs_bytes() == sizeof(h3_inputs), "h3_inputs_bytes");
         require(h3_outputs_bytes() == sizeof(h3_outputs), "h3_outputs_bytes");
         require(h3_picture_bytes() == sizeof(h3_picture), "h3_picture_bytes");
         require(h3_video_bytes() == sizeof(h3_video), "h3_video_bytes");
+        require(h3_output_spec_bytes() == sizeof(h3_output_spec), "h3_output_spec_bytes");
+        require(h3_progress_event_bytes() == sizeof(h3_progress_event), "h3_progress_event_bytes");
         require(h3_free_vram(nullptr) == 1, "h3_free_vram(NULL) fails cleanly");
 
         const model::Options r10 = parse({"cfg=3.5", "prompt-neg=blurry, deformed", "sampler=euler", "dwd-adapter=pi_dwd.safetensors"});
@@ -562,13 +574,6 @@ int main() {
         require(model::find_default_checkpoint(fake_models, true).filename() == "minimax-h3-ref2va-nvfp4.safetensors",
                 "find_default_checkpoint prefers NVFP4 on Blackwell");
 
-        const int r6 = cli::estimate_resident_blocks(6);
-        const int r8 = cli::estimate_resident_blocks(8);
-        const int r12 = cli::estimate_resident_blocks(12);
-        const int r16 = cli::estimate_resident_blocks(16);
-        const int r24 = cli::estimate_resident_blocks(24);
-        require(r6 >= 0 && r6 < r8 && r8 < r12 && r12 < r16 && r16 == 50 && r24 == 50,
-                "resident block tiers monotonic and 50/50 at 16/24 GB");
         cli::DoctorReport dr{};
         dr.cuda_ok = true;
         dr.gpu_name = "RTX 4090";
@@ -576,10 +581,9 @@ int main() {
         dr.support_status = "supported";
         dr.vram_free_bytes = 22ull << 30;
         dr.vram_total_bytes = 24ull << 30;
-        dr.resident_by_gb = {{{6, r6}, {8, r8}, {12, r12}, {16, r16}, {24, r24}}};
         dr.cache_dir = "/cache/w4a4";
         dr.cache_writable = true;
-        dr.cache_keys = {{"e38f4820c0320894", "W4A4", 10ull << 30}};
+        dr.cache_keys = {{"e38f4820c0320894", "", "W4A4", 10ull << 30}};
         const std::string doc_plain = cli::format_doctor_text(dr, false);
         require(doc_plain.find("sfumato - tela doctor") != std::string::npos && doc_plain.find("1 keys (10.0 GB)") != std::string::npos && doc_plain.find('\x1b') == std::string::npos,
                 "doctor plain text has no ANSI");
@@ -590,7 +594,7 @@ int main() {
 
       {
         const CliResult ver = run_h3(h3_bin, {"--version"});
-        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v3)") != std::string::npos,
+        require(ver.code == 0 && ver.output.find("sfumato tela " H3_VERSION " (abi v4)") != std::string::npos,
                 "--version output: " + ver.output);
         const CliResult hlp = run_h3(h3_bin, {"--help"});
         require(hlp.code == 0 && hlp.output.find("tela doctor") != std::string::npos &&
@@ -619,7 +623,7 @@ int main() {
         expect_cli(h3_bin, {"render", "--prompt=a sunset", "--cfg=3.5", "--steps=4", "--seed=-1", "--size=0.5mp",
                             "--output=" + (scratch / "eq.png").string(), "--unknown-opt=1"},
                    {"unknown option 'unknown-opt'"});
-        expect_cli(h3_bin, {"render", "--prompt=hi", "--width=700", "--height=704", "-o", "out.png"}, {"32"});
+        expect_cli(h3_bin, {"render", "--prompt=hi", "--width=0", "--height=704", "-o", "out.png"}, {"positive"});
         expect_cli(h3_bin, {"render", "--prompt=hi", "--width=512", "-o", "out.png"}, {"--height"});
         expect_cli(h3_bin, {"render", "--prompt=hi", "--frames=-1", "-o", "out.png"}, {"--frames"});
         expect_cli(h3_bin, {"doctor", "--device"}, {"missing value", "--device"});
@@ -629,32 +633,24 @@ int main() {
           cli::DoctorReport h{};
           h.cuda_ok = h.ffmpeg_ok = h.ffprobe_ok = true;
           h.models_dir = "/m";
-          h.checkpoints = {{"minimax-h3.safetensors", "INT4", 1}};
-          h.has_text_encoder = h.has_video_vae_enc = h.has_video_vae_dec = true;
+          h.checkpoints = {{"minimax-h3.safetensors", "h3", "INT4", 1, "", {}, true, true}};
           require(h.is_healthy(), "complete doctor report is healthy");
           h.ffprobe_ok = false;
           require(!h.is_healthy(), "missing ffprobe is unhealthy");
-          h.ffprobe_ok = true; h.has_text_encoder = false;
-          require(!h.is_healthy(), "missing text_encoder is unhealthy");
-          h.has_text_encoder = true; h.has_video_vae_enc = false;
-          require(!h.is_healthy(), "missing video_vae_enc is unhealthy");
-          h.has_video_vae_enc = true; h.has_video_vae_dec = false;
-          require(!h.is_healthy(), "missing video_vae_dec is unhealthy");
+          h.ffprobe_ok = true;
+          h.checkpoints.clear();
+          require(!h.is_healthy(), "empty checkpoints is unhealthy");
         }
         {
-          const fs::path int8_only = scratch / "models_int8_vae_only";
-          fs::create_directories(int8_only / "diffusion_models");
-          fs::create_directories(int8_only / "text_encoders");
-          fs::create_directories(int8_only / "vae");
-          const model::Options def{};
-          { std::ofstream(int8_only / "diffusion_models" / "minimax-h3-ref2va-int4.safetensors") << "x"; }
-          { std::ofstream(int8_only / "text_encoders" / def.text_encoder) << "x"; }
-          { std::ofstream(int8_only / "vae" / def.video_vae_decode) << "x"; }
-          cli::DoctorReport rep = cli::collect_doctor_report(0, int8_only);
-          require(rep.has_text_encoder && rep.has_video_vae_dec && rep.has_video_vae_enc,
-                  "doctor marks video_vae_enc ok when only int8_convrot decoder is present");
+          const fs::path probed_dir = scratch / "models_probed";
+          fs::create_directories(probed_dir / "diffusion_models");
+          write_h3_stub(probed_dir / "diffusion_models" / "minimax-h3-ref2va-int4.safetensors", true);
+          cli::DoctorReport rep = cli::collect_doctor_report(0, probed_dir);
+          require(rep.checkpoints.size() == 1 && rep.checkpoints[0].family == "h3" &&
+                      rep.checkpoints[0].supports_video && rep.checkpoints[0].supports_audio,
+                  "doctor probes checkpoint family and capabilities");
           rep.cuda_ok = rep.ffmpeg_ok = rep.ffprobe_ok = true;
-          require(rep.is_healthy(), "doctor is healthy with int8_convrot-only video VAE");
+          require(rep.is_healthy(), "doctor is healthy with probed checkpoint");
         }
       }
 
@@ -818,9 +814,9 @@ int main() {
           }
         }
 
-        { std::ofstream(mr_tela / "diffusion_models" / "minimax-h3-ref2va-int4.safetensors") << "tela"; }
-        { std::ofstream(mr_comfy / "diffusion_models" / "minimax-h3-ref2va-int4.safetensors") << "comfy"; }
-        { std::ofstream(mr_comfy / "diffusion_models" / "minimax-h3-fl2va-int4.safetensors") << "comfy2"; }
+        write_h3_stub(mr_tela / "diffusion_models" / "minimax-h3-ref2va-int4.safetensors", true, 4);
+        write_h3_stub(mr_comfy / "diffusion_models" / "minimax-h3-ref2va-int4.safetensors", true, 8);
+        write_h3_stub(mr_comfy / "diffusion_models" / "minimax-h3-fl2va-int4.safetensors", true, 4);
         { std::ofstream(mr_comfy / "loras" / "only_comfy.safetensors") << "c"; }
         { std::ofstream(mr_tela / "loras" / "shared.safetensors") << "t"; }
         { std::ofstream(mr_comfy / "loras" / "shared.safetensors") << "c"; }
@@ -907,14 +903,15 @@ int main() {
 
         const cli::DoctorReport dr_multi = cli::collect_doctor_report(0);
         require(dr_multi.roots.size() == 2 && dr_multi.write_dir == mr_tela &&
-                    dr_multi.has_text_encoder && dr_multi.has_video_vae_dec && dr_multi.has_video_vae_enc &&
-                    dr_multi.image_vae_file == model::k_ostris_image_vae_file && dr_multi.checkpoints.size() == 2,
+                    dr_multi.checkpoints.size() == 2 && dr_multi.checkpoints[0].family == "h3",
                 "doctor aggregates mixed tela+comfyui roots and deduplicates colliding checkpoints");
         const auto dj = cli::doctor::to_json(dr_multi);
         require(dj["models"]["dir"] == mr_tela.string() && dj["models"]["write_dir"] == mr_tela.string() &&
                     dj["models"]["roots"].size() == 2 && dj["models"]["roots"][0]["source"] == "tela" &&
-                    dj["models"]["roots"][0]["exists"] == true && dj["models"]["roots"][1]["source"] == "comfyui",
-                "doctor JSON exposes roots, write_dir, and backwards-compatible dir");
+                    dj["models"]["roots"][0]["exists"] == true && dj["models"]["roots"][1]["source"] == "comfyui" &&
+                    dj["models"]["checkpoints"][0]["family"] == "h3" &&
+                    dj["models"]["checkpoints"][0]["capabilities"]["video"] == true,
+                "doctor JSON exposes roots, write_dir, family, capabilities, and backwards-compatible dir");
         const std::string dtxt = cli::format_doctor_text(dr_multi, false);
         require(dtxt.find("[tela]") != std::string::npos && dtxt.find("[comfyui]") != std::string::npos &&
                     dtxt.find("write=" + mr_tela.string()) != std::string::npos &&

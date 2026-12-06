@@ -4,7 +4,6 @@
 #include "models/h3/refmod.h"
 #include "models/qwen3vl/qwen3vl.h"
 
-#include <array>
 #include <stdexcept>
 
 namespace h3::engine {
@@ -16,9 +15,9 @@ int run_refmod_cli(int argc, char** argv) {
 namespace detail {
 
 std::span<const Family> builtin_families() {
-  static const std::array<Family, 1> k_families = {{
+  static const Family k_families[] = {
       models::h3::family(),
-  }};
+  };
   return k_families;
 }
 

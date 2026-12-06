@@ -1629,10 +1629,11 @@ namespace models::h3 {
 const engine::Family& family() {
   static const engine::Family k_h3_family{
       .name = "h3",
-      .probe = &has_any_h3_marker,
-      .spec_for = [](const Safetensors& st) -> engine::ModelSpec {
+      .probe = [](const Safetensors& st) -> std::optional<engine::ModelSpec> {
+        if (!has_any_h3_marker(st)) return std::nullopt;
         const bool has_audio = has_audio_head_marker(st);
-        return {"h3", model::block_count, 32, model::latent_channels, has_audio ? 24.f : 0.f, has_audio, has_audio};
+        return engine::ModelSpec{"h3", model::block_count, 32, model::latent_channels,
+                                 has_audio ? 24.f : 0.f, has_audio, has_audio};
       },
       .validate = &h3_validate,
       .find_default_ckpt = [](std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) {

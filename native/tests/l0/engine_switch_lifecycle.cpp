@@ -135,8 +135,10 @@ std::span<const Family> builtin_families() {
   static const Family k_fams[] = {
       {
           .name = "mock_a",
-          .probe = [](const Safetensors& st) { return st.has("mock_a.weight"); },
-          .spec_for = [](const Safetensors&) { return ModelSpec{"mock_a", 12, 16, 16, 0.f, false, false}; },
+          .probe = [](const Safetensors& st) -> std::optional<ModelSpec> {
+            if (!st.has("mock_a.weight")) return std::nullopt;
+            return ModelSpec{"mock_a", 12, 16, 16, 0.f, false, false};
+          },
           .validate = [](const Options& o) { validate_mock("A", o); },
           .find_default_ckpt = nullptr,
           .create = []() -> std::unique_ptr<Pipeline> { return std::make_unique<MockPipeline>("A", 0x11); },
@@ -144,8 +146,10 @@ std::span<const Family> builtin_families() {
       },
       {
           .name = "mock_b",
-          .probe = [](const Safetensors& st) { return st.has("mock_b.weight"); },
-          .spec_for = [](const Safetensors&) { return ModelSpec{"mock_b", 12, 16, 16, 0.f, false, false}; },
+          .probe = [](const Safetensors& st) -> std::optional<ModelSpec> {
+            if (!st.has("mock_b.weight")) return std::nullopt;
+            return ModelSpec{"mock_b", 12, 16, 16, 0.f, false, false};
+          },
           .validate = [](const Options& o) { validate_mock("B", o); },
           .find_default_ckpt = nullptr,
           .create = []() -> std::unique_ptr<Pipeline> { return std::make_unique<MockPipeline>("B", 0x22); },
@@ -219,6 +223,9 @@ int main() {
     h3_engine* eng = h3_open(open_a_opts, 2);
     require(eng != nullptr, std::string("h3_open(A) failed: ") + h3_error(nullptr));
 
+    h3_output_spec spec{};
+    require(h3_get_output_spec(eng, &spec) == 0 && std::string_view(spec.family) == "A" && spec.latent_c == 16,
+            "h3_get_output_spec populated after open(A)");
     h3_inputs in{};
     h3_outputs out{};
     require(h3_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11, "render A");

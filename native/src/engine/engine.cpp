@@ -119,13 +119,22 @@ void populate_outputs(const RenderResult& r, h3_outputs& out) noexcept {
   out.peak_bytes = r.peak_bytes;
 }
 
+void set_baseline_spec(h3_engine& e) {
+  if (!e.pipeline) {
+    e.last_spec = {};
+    return;
+  }
+  const ModelSpec ms = e.pipeline->spec();
+  e.last_spec = {ms.default_fps, ms.latent_channels, 0, 0, 0, ms.family ? ms.family : ""};
+}
+
 }
 
 std::span<const Family> families() { return detail::builtin_families(); }
 
 const Family* probe_family(const Safetensors& ckpt) {
   for (const Family& f : families()) {
-    if (f.probe && f.probe(ckpt)) return &f;
+    if (f.probe && f.probe(ckpt).has_value()) return &f;
   }
   return nullptr;
 }
@@ -134,12 +143,14 @@ std::optional<ProbedModel> probe_model(const fs::path& path) {
   if (path.empty()) return std::nullopt;
   try {
     const Safetensors st(path);
-    const Family* fam = probe_family(st);
-    if (!fam) return std::nullopt;
-    ModelSpec spec{};
-    if (fam->spec_for) spec = fam->spec_for(st);
-    else spec.family = fam->name;
-    return ProbedModel{fam, spec, static_cast<std::uint64_t>(st.total_bytes())};
+    for (const Family& f : families()) {
+      if (!f.probe) continue;
+      if (std::optional<ModelSpec> spec = f.probe(st)) {
+        if (!spec->family || !*spec->family) spec->family = f.name;
+        return ProbedModel{&f, *spec, static_cast<std::uint64_t>(st.total_bytes())};
+      }
+    }
+    return std::nullopt;
   } catch (...) {
     return std::nullopt;
   }
@@ -222,6 +233,7 @@ h3_engine* open(const char* const* options, int count, h3_progress_fn fn, void* 
   e->options = std::move(next);
   e->profile = profile;
   e->last_meta = e->pipeline->meta();
+  set_baseline_spec(*e);
   e->is_ready = true;
   return e.release();
 }
@@ -262,6 +274,7 @@ void set(h3_engine& e, const char* const* options, int count) {
     e.options = std::move(next);
     e.profile = profile;
     e.last_meta = e.pipeline->meta();
+    set_baseline_spec(e);
     e.is_ready = true;
     return;
   }
@@ -276,6 +289,7 @@ void set(h3_engine& e, const char* const* options, int count) {
     e.family = nullptr;
     e.last_result = {};
     e.last_meta = {};
+    e.last_spec = {};
     e.is_ready = false;
   }
 
@@ -308,6 +322,7 @@ void set(h3_engine& e, const char* const* options, int count) {
   e.options = std::move(next);
   e.profile = profile;
   e.last_meta = e.pipeline->meta();
+  set_baseline_spec(e);
   e.is_ready = true;
 }
 
@@ -322,6 +337,15 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
 
   e.last_result = e.pipeline->render(in, e.stream, e.progress_fn, e.progress_ctx);
   e.last_meta = e.pipeline->meta();
+  const ModelSpec ms = e.pipeline->spec();
+  e.last_spec = {
+      e.last_result.fps > 0.f ? e.last_result.fps : ms.default_fps,
+      e.last_result.latent_c > 0 ? e.last_result.latent_c : ms.latent_channels,
+      e.last_result.latent_t,
+      e.last_result.latent_h,
+      e.last_result.latent_w,
+      ms.family ? ms.family : "",
+  };
   populate_outputs(e.last_result, out);
 }
 

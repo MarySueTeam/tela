@@ -4,7 +4,6 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "h3/engine.h"
-#include "models/h3/options.h"
 #include "output_name.h"
 #include "preview.h"
 #include "serve.h"
@@ -46,6 +45,7 @@ struct ShotSpec {
   std::string prompt;
   std::string prompt_neg;
   int frames = 0;
+  std::optional<double> seconds;
   std::optional<std::uint64_t> seed;
   std::optional<float> cfg;
   std::optional<std::vector<std::string>> refmods;
@@ -212,7 +212,7 @@ Cli parse_render(const std::vector<std::string>& args) {
       cli.seed = (val == "-1" || val == "random") ? cli::random_seed() : parse_flag_int<std::uint64_t>(key, val);
     } else if (key == "width" || key == "height") {
       const int v = parse_flag_int<int>(key, cur.need(key, eq));
-      if (v <= 0 || v % 32 != 0) usage("--" + key + " must be a positive multiple of 32");
+      if (v <= 0) usage("--" + key + " must be positive");
       (key == "width" ? cli.width : cli.height) = v;
     } else if (key == "frames") {
       cli.frames = parse_flag_int<int>(key, cur.need(key, eq));
@@ -306,7 +306,7 @@ std::vector<ShotSpec> load_shots_json(const std::string& spec) {
     } else if (obj.contains("seconds") && obj["seconds"].is_number()) {
       const double sec = obj["seconds"].get<double>();
       if (!(sec > 0.0)) throw std::runtime_error("--shots: shot " + std::to_string(i + 1) + " seconds must be positive");
-      sh.frames = std::max(5, engine::round_up_frames(int(std::nearbyint(sec * 24.0))));
+      sh.seconds = sec;
     }
     if (obj.contains("seed")) {
       if (obj["seed"].is_number_integer()) {
@@ -450,9 +450,23 @@ void render_request(const Cli& cli) {
   inputs.request = cli.request.c_str();
   bool had_preview = false;
   const h3_outputs out = render_with_hud(engine, inputs, cli.output.filename().string(), detach, had_preview);
-  const std::vector<std::int64_t> shape = {24, scalar("video_t"), scalar("video_h"), scalar("video_w")};
+  h3_output_spec spec{};
+  h3_get_output_spec(engine.handle, &spec);
+  const std::vector<std::int64_t> shape = {
+      spec.latent_c > 0 ? spec.latent_c : 24,
+      spec.latent_t > 0 ? spec.latent_t : scalar("video_t"),
+      spec.latent_h > 0 ? spec.latent_h : scalar("video_h"),
+      spec.latent_w > 0 ? spec.latent_w : scalar("video_w"),
+  };
   const TensorView latent{Dtype::f32, shape, reinterpret_cast<const std::byte*>(out.latent), out.latent_floats * sizeof(float)};
   write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}});
+}
+
+std::string refmod_stem(std::string_view spec) {
+  const std::size_t sep = spec.find_last_of("/\\");
+  const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
+  const std::size_t colon = spec.find(':', base_start);
+  return fs::path(spec.substr(0, colon)).stem().string();
 }
 
 void render_clips(const Cli& cli) {
@@ -476,7 +490,7 @@ void render_clips(const Cli& cli) {
   const std::string ref_stem = !cli.sheets.empty()
                                    ? cli.sheets[0].path.stem().string()
                                    : (!cli.refmods.empty()
-                                          ? refmod::parse_spec(cli.refmods[0]).path.stem().string()
+                                          ? refmod_stem(cli.refmods[0])
                                           : (!cli.canvas.empty()
                                                  ? cli.canvas.stem().string()
                                                  : (!cli.first_frame.empty()
@@ -498,7 +512,7 @@ void render_clips(const Cli& cli) {
     return f;
   };
 
-  const int max_clip_frames = cli.frames <= 0 ? 0 : engine::round_up_frames(cli.frames);
+  const int max_clip_frames = cli.frames <= 0 ? 0 : cli.frames + 32;
 
   struct InitialMedia { std::vector<engine::Picture> sheets; engine::Pcm sound; std::vector<engine::Clip> clips; };
   auto init_fut = std::async(std::launch::async, [&] {
@@ -549,6 +563,9 @@ void render_clips(const Cli& cli) {
                                                  cli.width, cli.height, eff_frames, cli.seed, cli.prompt_neg, cli.cfg);
       bool had_preview = false;
       const h3_outputs out = render_with_hud(engine, inputs, hud_name, detach, had_preview, &out_spec, &pre_fields);
+      h3_output_spec spec{};
+      h3_get_output_spec(engine.handle, &spec);
+      const double fps = spec.fps > 0.f ? double(spec.fps) : 24.0;
       flush_write();
       const cli::output_name::Fields post_fields = make_fields(i, meta, out.width, out.height, out.frame_count);
       auto reserved = std::make_shared<cli::output_name::ReservedPath>(cli::output_name::reserve(out_spec, post_fields));
@@ -556,12 +573,12 @@ void render_clips(const Cli& cli) {
       if (i + 1 < run_count) {
         auto owned = std::make_shared<cli::OwnedOutput>(cli::copy_output(out));
         const engine::VideoEncodeOptions encode = cli.video_encode;
-        pending_write = std::async(std::launch::async, [owned, reserved, encode] {
-          cli::write_output_media(owned->view(), reserved->path(), encode);
+        pending_write = std::async(std::launch::async, [owned, reserved, encode, fps] {
+          cli::write_output_media(owned->view(), reserved->path(), encode, fps);
           reserved->commit();
         });
       } else {
-        cli::write_output_media(out, dst, cli.video_encode);
+        cli::write_output_media(out, dst, cli.video_encode, fps);
         reserved->commit();
       }
       if (!had_preview) {
@@ -595,6 +612,9 @@ void render_shots(const Cli& cli) {
   const Engine engine(cli.options, open_hud ? cli::PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
+  h3_output_spec init_spec{};
+  h3_get_output_spec(engine.handle, &init_spec);
+  const double shot_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
 
   const fs::path tmp_dir =
       fs::temp_directory_path() / ("tela-shots-" + std::to_string(os::process_id()) + "-" + std::to_string(cli::random_seed()));
@@ -632,8 +652,9 @@ void render_shots(const Cli& cli) {
     else for (const std::string& r : rms) delta.push_back("refmod=" + r);
     engine.set(delta);
 
-    const int eff_frames = sh.frames > 0 ? sh.frames : cli.frames;
-    const int max_clip_frames = eff_frames <= 0 ? 0 : engine::round_up_frames(eff_frames);
+    const int eff_frames = sh.frames > 0 ? sh.frames
+                                         : (sh.seconds ? std::max(1, int(std::nearbyint(*sh.seconds * shot_fps))) : cli.frames);
+    const int max_clip_frames = eff_frames <= 0 ? 0 : eff_frames + 32;
     const std::vector<engine::Clip> clips = cli::read_clips_parallel(sh.guides, max_clip_frames);
     const std::vector<h3_video> guide_views = cli::make_guide_views(clips, sh.guides);
     engine::Pcm sound = sh.audio.empty() ? engine::Pcm{} : engine::read_pcm(sh.audio);
@@ -654,7 +675,9 @@ void render_shots(const Cli& cli) {
     final_w = out.width, final_h = out.height, total_frames += out.frame_count;
 
     const fs::path shot_mp4 = tmp_dir / (label + ".mp4");
-    engine::write_clip(out, shot_mp4, cli.video_encode);
+    h3_output_spec out_spec_v{};
+    h3_get_output_spec(engine.handle, &out_spec_v);
+    engine::write_clip(out, shot_mp4, cli.video_encode, out_spec_v.fps > 0.f ? double(out_spec_v.fps) : shot_fps);
     shot_mp4s.push_back(shot_mp4);
 
     if (out.frames && out.frame_count > 0) {

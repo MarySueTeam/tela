@@ -4,8 +4,8 @@
 #include "core/parse.h"
 #include "engine/media.h"
 #include "engine/options.h"
+#include "engine/pipeline.h"
 #include "h3/engine.h"
-#include "models/h3/options.h"
 #include "output_name.h"
 
 #include <nlohmann/json.hpp>
@@ -103,6 +103,7 @@ struct RenderBackend {
   std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
   std::function<nlohmann::json()> list_models;
+  std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
   std::function<void(std::string_view)> warn_sink;
   std::string gpu_name = "CUDA GPU";
   std::string default_model = "tela";
@@ -111,6 +112,62 @@ struct RenderBackend {
   std::filesystem::path work_dir;
   bool preload_codecs = true;
 };
+
+struct ServeOptionPolicy {
+  std::vector<std::string> global_options;
+  std::vector<std::string> startup_family_options;
+  std::string startup_checkpoint;
+  std::string startup_family;
+};
+
+inline void partition_startup_options(std::span<const std::string> engine_options, ServeOptionPolicy& policy) {
+  policy.global_options.clear();
+  policy.startup_family_options.clear();
+  bool has_preload = false;
+  std::vector<std::string_view> views;
+  views.reserve(engine_options.size());
+  for (const std::string& o : engine_options) views.emplace_back(o);
+  const engine::Options parsed = engine::parse(views);
+  policy.startup_family_options = parsed.extra;
+
+  for (const std::string& o : engine_options) {
+    const std::size_t eq = o.find('=');
+    std::string k = ascii_lower(std::string_view(o).substr(0, eq));
+    std::replace(k.begin(), k.end(), '_', '-');
+    if (k == "checkpoint" || k == "preset" || k == "reset") continue;
+    if (!engine::is_engine_option_key(k)) continue;
+    if (k == "preload-codecs") has_preload = true;
+    if (k == "quant" && eq != std::string::npos) {
+      const std::string_view v = std::string_view(o).substr(eq + 1);
+      const std::string part = ascii_lower(v.substr(0, v.find('=')));
+      if (part != "dit" && part != "attn" && part != "attn-dense" && part != "attn-sparse" && part != "text")
+        continue;
+    }
+    if (k == "lora" && eq != std::string::npos) {
+      const std::string_view v = std::string_view(o).substr(eq + 1);
+      if (ascii_lower(v).ends_with(":ref")) continue;
+    }
+    policy.global_options.push_back(o);
+  }
+  if (!has_preload) policy.global_options.insert(policy.global_options.begin(), "preload-codecs=on");
+}
+
+inline std::vector<std::string> build_effective_options(
+    const ServeOptionPolicy& policy, const std::string& resolved_ckpt, const std::string& target_family,
+    std::span<const std::string> job_opts) {
+  std::vector<std::string> eff = policy.global_options;
+  if (!resolved_ckpt.empty()) eff.push_back("checkpoint=" + resolved_ckpt);
+  if (!target_family.empty() && target_family == policy.startup_family) {
+    eff.insert(eff.end(), policy.startup_family_options.begin(), policy.startup_family_options.end());
+  }
+  for (const std::string& o : job_opts) {
+    std::string k = ascii_lower(std::string_view(o).substr(0, o.find('=')));
+    std::replace(k.begin(), k.end(), '_', '-');
+    if (k == "checkpoint") continue;
+    eff.push_back(o);
+  }
+  return eff;
+}
 
 struct SizeSpec { bool is_wh = false; double mp = 0; std::string mp_text; int w = 0, h = 0; };
 struct SheetRef { std::filesystem::path path; double mp = 0; };
@@ -263,8 +320,8 @@ inline ParsedRef parse_ref_spec(const std::string& spec) {
         if (size->mp <= 0) throw std::runtime_error("--ref image size must be positive, got '" + spec + "'");
         mp = size->mp;
       } else {
-        if (size->w <= 0 || size->h <= 0 || size->w % 32 || size->h % 32)
-          throw std::runtime_error("--ref image dimensions must be positive multiples of 32, got '" + spec + "'");
+        if (size->w <= 0 || size->h <= 0)
+          throw std::runtime_error("--ref image dimensions must be positive, got '" + spec + "'");
         mp = double(size->w) * size->h / (1024.0 * 1024.0);
       }
     }
@@ -293,8 +350,8 @@ inline void apply_size_spec(const std::string& value, int& width, int& height, s
     width = height = 0;
     options.push_back("megapixels=" + sz->mp_text);
   } else {
-    if (sz->w <= 0 || sz->h <= 0 || sz->w % 32 || sz->h % 32)
-      throw std::runtime_error(std::string(label) + " dimensions must be positive multiples of 32, got '" + value + "'");
+    if (sz->w <= 0 || sz->h <= 0)
+      throw std::runtime_error(std::string(label) + " dimensions must be positive, got '" + value + "'");
     width = sz->w, height = sz->h;
   }
 }
@@ -346,9 +403,9 @@ inline bool serves_preloaded_codecs(const std::vector<std::string>& engine_optio
 }
 
 inline void write_output_media(const h3_outputs& outputs, const std::filesystem::path& path,
-                               const engine::VideoEncodeOptions& encode = {}) {
+                               const engine::VideoEncodeOptions& encode = {}, double fps = 24.0) {
   if (is_image_output_ext(path)) engine::write_image(outputs, path);
-  else engine::write_clip(outputs, path, encode);
+  else engine::write_clip(outputs, path, encode, fps);
 }
 
 inline std::vector<engine::Clip> read_clips_parallel(std::span<const GuideRef> guides, int max_clip_frames) {
@@ -639,17 +696,68 @@ inline std::string checkpoint_format_label(std::string_view filename) {
   return "BF16";
 }
 
-inline bool is_tela_checkpoint_name(std::string_view filename) {
-  const std::string low = ascii_lower(filename);
-  if (!low.ends_with(".safetensors") || low.starts_with('.')) return false;
-  return low.find("h3") != std::string::npos || low.find("minimax") != std::string::npos ||
-         low.find("viggle") != std::string::npos;
+inline bool is_probeable_model_entry(const std::filesystem::path& p) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const std::string name = p.filename().string();
+  if (name.empty() || name.front() == '.') return false;
+  if (fs::is_regular_file(p, ec)) return ascii_lower(name).ends_with(".safetensors");
+  if (fs::is_directory(p, ec)) {
+    return fs::is_regular_file(p / "model.safetensors.index.json", ec) ||
+           fs::is_regular_file(p / "diffusion_pytorch_model.safetensors.index.json", ec) ||
+           fs::is_directory(p / "transformer", ec);
+  }
+  return false;
+}
+
+inline std::optional<engine::ProbedModel> probe_cached(const std::filesystem::path& p) {
+  namespace fs = std::filesystem;
+  struct CacheEntry {
+    std::uint64_t size = 0;
+    fs::file_time_type mtime{};
+    std::optional<engine::ProbedModel> probed;
+  };
+  static std::mutex mu;
+  static std::map<std::string, CacheEntry> cache;
+
+  std::error_code ec;
+  fs::path stat_target = p;
+  if (fs::is_directory(p, ec)) {
+    try {
+      stat_target = Safetensors::resolve_checkpoint_path(p);
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+  const std::uint64_t sz = fs::file_size(stat_target, ec);
+  if (ec) return std::nullopt;
+  const fs::file_time_type mtime = fs::last_write_time(stat_target, ec);
+  if (ec) return std::nullopt;
+  const fs::path norm = fs::weakly_canonical(p, ec);
+  const std::string key = (ec ? p.lexically_normal() : norm).string();
+
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (const auto it = cache.find(key); it != cache.end() && it->second.size == sz && it->second.mtime == mtime)
+      return it->second.probed;
+  }
+  std::optional<engine::ProbedModel> probed = engine::probe_model(p);
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    cache[key] = CacheEntry{sz, mtime, probed};
+  }
+  return probed;
 }
 
 inline nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots,
                                             std::string_view active_model = {}) {
   namespace fs = std::filesystem;
-  struct Entry { std::string id, format, source; std::uint64_t bytes = 0; std::int64_t created = 0; };
+  struct Entry {
+    std::string id, family, format, source;
+    std::uint64_t bytes = 0;
+    std::int64_t created = 0;
+    engine::ModelSpec spec{};
+  };
   std::map<std::string, Entry> by_id;
   const std::int64_t fallback_ts = unix_now();
 
@@ -659,24 +767,34 @@ inline nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> ro
     const fs::path diff_dir = rt.dir / "diffusion_models";
     if (!fs::is_directory(diff_dir, ec)) continue;
     for (const auto& de : fs::directory_iterator(diff_dir, ec)) {
-      std::error_code fec;
-      if (!fs::is_regular_file(de.path(), fec)) continue;
+      if (!is_probeable_model_entry(de.path())) continue;
       const std::string name = de.path().filename().string();
-      if (!is_tela_checkpoint_name(name) && name != active_model) continue;
       if (by_id.contains(name)) continue;
-      const std::uint64_t sz = fec ? 0ull : static_cast<std::uint64_t>(fs::file_size(de.path(), fec));
-      by_id.emplace(name, Entry{name, checkpoint_format_label(name), rt.source ? rt.source : "", sz, fallback_ts});
+      const auto probed = probe_cached(de.path());
+      if (!probed || !probed->family) continue;
+      const std::string fam = probed->spec.family ? std::string(probed->spec.family) : std::string(probed->family->name);
+      by_id.emplace(name, Entry{name, fam, checkpoint_format_label(name), rt.source ? rt.source : "",
+                                probed->total_bytes, fallback_ts, probed->spec});
     }
   }
   if (!active_model.empty() && !by_id.contains(std::string(active_model))) {
     const std::string id(active_model);
-    by_id.emplace(id, Entry{id, checkpoint_format_label(active_model), "active", 0ull, fallback_ts});
+    by_id.emplace(id, Entry{id, "", checkpoint_format_label(active_model), "active", 0ull, fallback_ts, {}});
   }
   nlohmann::json data = nlohmann::json::array();
   for (const auto& [_, e] : by_id) {
-    data.push_back({{"id", e.id}, {"object", "model"}, {"created", e.created},
-                    {"owned_by", "tela"}, {"format", e.format}, {"bytes", e.bytes},
-                    {"source", e.source}});
+    data.push_back({
+        {"id", e.id},
+        {"object", "model"},
+        {"created", e.created},
+        {"owned_by", "tela"},
+        {"family", e.family},
+        {"format", e.format},
+        {"bytes", e.bytes},
+        {"source", e.source},
+        {"capabilities", {{"image", true}, {"video", e.spec.supports_video}, {"audio", e.spec.supports_audio}}},
+        {"default_fps", e.spec.default_fps},
+    });
   }
   return {{"object", "list"}, {"data", std::move(data)}};
 }
@@ -705,7 +823,8 @@ inline std::string resolve_model_name(std::span<const parse::ModelRoot> roots, s
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
     const fs::path diff_dir = rt.dir / "diffusion_models";
-    if (fs::is_regular_file(diff_dir / requested, ec)) return std::string(requested);
+    if (fs::is_regular_file(diff_dir / requested, ec) || fs::is_directory(diff_dir / requested, ec))
+      return std::string(requested);
     const std::string with_ext = std::string(requested) + ".safetensors";
     if (fs::is_regular_file(diff_dir / with_ext, ec)) return with_ext;
   }
@@ -793,10 +912,9 @@ inline void parse_common_sampling(const JsonReader& r, RenderJob& job) {
       throw BadRequest("'cfg' must be a finite number >= 0", "cfg");
     job.cfg = static_cast<float>(cfg_v->get<double>());
   }
-  if (auto s = r.opt_str("sampler", "a non-empty string (lcm|euler|piflow)")) {
+  if (auto s = r.opt_str("sampler", "a non-empty string")) {
     const std::string low = ascii_lower(*s);
-    if (low != "lcm" && low != "euler" && low != "piflow")
-      throw BadRequest("'sampler' must be one of lcm, euler, or piflow, got '" + low + "'", "sampler");
+    if (low.empty()) throw BadRequest("'sampler' must not be empty", "sampler");
     job.sampler = low, job.options.push_back("sampler=" + job.sampler);
   }
   if (auto v = r.opt_int("steps", 1, INT_MAX)) job.options.push_back("steps=" + std::to_string(*v));
@@ -879,13 +997,7 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
   if (auto v = r.opt_int("window_frames", 0, INT_MAX)) job.options.push_back("window_frames=" + std::to_string(*v));
   if (auto v = r.opt_int("window_overlap", 0, INT_MAX)) job.options.push_back("window_overlap=" + std::to_string(*v));
   r.fwd_str("window_rope", "\"local\" or \"global\"", job.options);
-  if (auto s = r.opt_str("window_blend", "\"auto\", \"average\", \"pin[:carry]\", or \"warmup[:steps[:carry]]\"")) {
-    const std::string opt = "window-blend=" + *s;
-    const std::string_view view = opt;
-    try { (void)model::parse(std::span<const std::string_view>(&view, 1)); }
-    catch (const std::exception& e) { throw BadRequest(e.what(), "window_blend"); }
-    job.options.push_back("window_blend=" + *s);
-  }
+  r.fwd_str("window_blend", "\"auto\", \"average\", \"pin[:carry]\", or \"warmup[:steps[:carry]]\"", job.options);
   if (auto v = r.opt_int("crf", 0, 51)) job.crf = *v;
   if (auto s = r.opt_str("pix_fmt", "\"yuv420p\" or \"yuv444p\"")) {
     std::string fmt = ascii_lower(*s);
@@ -1039,8 +1151,8 @@ inline void validate_job_geometry(const RenderJob& job) {
     try { apply_size_spec(job.size, w, h, dummy, "size"); }
     catch (const std::exception& e) { throw BadRequest(e.what(), "size"); }
   }
-  if ((w != 0 || h != 0) && (w <= 0 || h <= 0 || w % 32 != 0 || h % 32 != 0))
-    throw BadRequest("width and height must both be positive multiples of 32", "size");
+  if ((w != 0 || h != 0) && (w <= 0 || h <= 0))
+    throw BadRequest("width and height must both be positive", "size");
 }
 
 }
@@ -1343,6 +1455,23 @@ class ApiRouter {
     return HttpResponse{200, it->second.content_type, {}, {}, it->second.path};
   }
 
+  std::optional<engine::ModelSpec> lookup_model_spec(std::string_view model,
+                                                     std::span<const parse::ModelRoot> roots) const {
+    if (backend_.resolve_spec) {
+      if (auto s = backend_.resolve_spec(model)) return s;
+    }
+    if (model.empty()) return std::nullopt;
+    std::error_code ec;
+    for (const parse::ModelRoot& rt : roots) {
+      if (rt.dir.empty()) continue;
+      const std::filesystem::path cand = rt.dir / "diffusion_models" / model;
+      if (std::filesystem::exists(cand, ec)) {
+        if (auto p = probe_cached(cand)) return p->spec;
+      }
+    }
+    return std::nullopt;
+  }
+
   HttpResponse handle_video_create(const HttpRequest& req) {
     std::vector<std::filesystem::path> owned_inputs, uploaded_refs;
     std::string mask_path;
@@ -1355,6 +1484,15 @@ class ApiRouter {
       detail::parse_media_fields(r, job);
       for (const auto& p : uploaded_refs) job.refs.push_back(p.string());
       if (!mask_path.empty()) job.options.push_back("ref_mask=" + mask_path);
+      const auto roots = active_model_roots();
+      detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, roots, job);
+      const std::optional<engine::ModelSpec> spec = lookup_model_spec(job.model, roots);
+      if (spec && !spec->supports_video) {
+        throw BadRequest("model '" + job.model + "' (" + std::string(spec->family ? spec->family : "") +
+                         ") does not support video generation; use POST /v1/images/generations",
+                         "model", 400);
+      }
+      const double fps = (spec && spec->default_fps > 0.f) ? double(spec->default_fps) : double(k_default_video_fps);
       if (job.frames == 0) {
         if (const auto* sec = r.field("seconds")) {
           double sv = 0;
@@ -1365,13 +1503,11 @@ class ApiRouter {
             if (ec != std::errc{} || stop != s.data() + s.size()) throw BadRequest("'seconds' must be a number", "seconds");
           } else throw BadRequest("'seconds' must be a number", "seconds");
           if (!std::isfinite(sv) || sv <= 0.0 || sv > 120.0) throw BadRequest("'seconds' must be in (0, 120]", "seconds");
-          job.frames = std::max(5, static_cast<int>(std::lround(sv * k_default_video_fps)));
+          job.frames = std::max(2, static_cast<int>(std::lround(sv * fps)));
         }
-      } else if (job.frames < 5) {
-        throw BadRequest("'frames' must be >= 5 for video generation", "frames");
+      } else if (job.frames < 2) {
+        throw BadRequest("'frames' must be >= 2 for video generation", "frames");
       }
-      const auto roots = active_model_roots();
-      detail::apply_model_field(r.opt_str("model", "a model name").value_or(""), backend_.default_model, roots, job);
       detail::validate_job_geometry(job);
     } catch (...) {
       for (const auto& p : owned_inputs) { std::error_code ec; std::filesystem::remove(p, ec); }

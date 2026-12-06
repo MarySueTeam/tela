@@ -23,6 +23,7 @@ struct h3_engine {
   std::string error;
   h3::engine::RenderResult last_result;
   h3::engine::RenderMeta last_meta;
+  h3_output_spec last_spec{};
   bool is_ready = false;
 
   h3_engine() = default;
