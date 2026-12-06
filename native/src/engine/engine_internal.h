@@ -1,7 +1,6 @@
 #pragma once
 
 #include "engine/cache.h"
-#include "engine/codecs.h"
 #include "engine/options.h"
 #include "h3/engine.h"
 #include "lora/lora.h"
@@ -31,10 +30,7 @@ struct h3_engine {
 
   h3_engine() = default;
   h3_engine(const h3_engine&) = delete;
-  ~h3_engine() {
-    h3::plan::close(model.plan);
-    if (stream) cudaStreamDestroy(stream);
-  }
+  ~h3_engine() noexcept;
 };
 
 namespace h3::engine::detail {

@@ -451,6 +451,7 @@ if(H3_TESTS)
 
   h3_add_test(l0 core_heap tests/l0/core_heap.cu h3_core)
   h3_add_test(l0 core_heap_alloc tests/l0/core_heap_alloc.cpp h3_core)
+  h3_add_test(l0 core_heap_lifecycle tests/l0/core_heap_lifecycle.cpp h3_engine)
   h3_add_test(l0 core_io tests/l0/core_io.cu h3_core)
   h3_add_test(l0 gpu_read tests/l0/gpu_read.cpp h3_gpu)
   h3_add_test(l0 kernels_attn_dense tests/l0/kernels_attn_dense.cpp h3_kernels)

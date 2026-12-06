@@ -154,16 +154,6 @@ bool all_qkv_stats_valid(const Buffers& b) {
 
 }
 
-bool DitGraphCache::is_warmed(const WarmShapeKey& shape) const {
-  return std::find(warmed_shapes.begin(), warmed_shapes.end(), shape) != warmed_shapes.end();
-}
-
-void DitGraphCache::mark_warmed(const WarmShapeKey& shape) {
-  if (is_warmed(shape)) return;
-  if (warmed_shapes.size() >= k_max_warm_shapes) warmed_shapes.erase(warmed_shapes.begin());
-  warmed_shapes.push_back(shape);
-}
-
 void DitGraphCache::evict_branch(int cfg_branch) noexcept {
   evict_if([&](const GraphEntry& e) { return e.key.cfg_branch == cfg_branch; });
 }

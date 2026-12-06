@@ -49,6 +49,35 @@ const char* quant_label(const gpu::Precision& p) {
   return "W4A4";
 }
 
+void clear_branches(model::Model& m) noexcept {
+  m.graph_cache.reset();
+  m.weights.branch_factors.clear();
+  for (model::Block& blk : m.weights.blocks) blk.branch = {};
+  for (model::RefinerBlock& blk : m.weights.refiner) blk.branch = {};
+  m.weights.condition_branch = {};
+  m.branch_heap.release_va();
+}
+
+void release_resources(h3_engine& e) noexcept {
+  if (e.stream) gpu::drain_teardown(e.stream);
+  e.cache = Cache{};
+  e.codecs.reset();
+  e.model.graph_cache.reset();
+  plan::close(e.model.plan);
+  e.model.arena.release();
+  e.model.branch_heap.release_va();
+  e.model.ref_lora.reset();
+  e.model.refiner_pinned.reset();
+  e.model.heap.release_va();
+  e.model.stream_pieces = {};
+  e.model.weights = {};
+  e.model.buffers = {};
+  e.model.resident_blocks = 0;
+  e.result = {};
+  e.decoded = {};
+  e.is_ready = false;
+}
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -391,6 +420,8 @@ Cache make_cache(h3_engine& e) {
         ensure_vram(e, std::max(need, floor), std::size_t(512) << 20);
         codecs.start_prep(in, g, ng, ns);
       },
+      .should_overlap = [&e] { return e.codecs && e.codecs->should_overlap_encode(); },
+      .set_overlap = [&e](bool active) { if (e.codecs) e.codecs->set_encode_overlap(active); },
       .prompt = [&e](const h3_inputs& in, const Geometry& g) {
         const bool cap = (e.active_prompt_frames == 0) && (e.options.codec_opsd.mode == RefTokensMode::pcrg);
         Geometry pg = g;
@@ -464,6 +495,18 @@ void load_weights(h3_engine& e) {
                                                quant_label(e.model.profile.precision), e.options.vram_budget, e.stream, {});
     w4a4_opts.on_calibrate(0, model::block_count, 0.0, "load:" + e.options.checkpoint.filename().string());
   }
+  if (e.stream) gpu::sync_setup(e.stream);
+  e.model.graph_cache.reset();
+  plan::release_caches(e.model.plan);
+  e.model.arena.release();
+  e.model.branch_heap.reset();
+  e.model.ref_lora.reset();
+  e.model.refiner_pinned.reset();
+  e.model.heap.reset();
+  e.model.stream_pieces = {};
+  e.model.weights = {};
+  e.model.buffers = {};
+  e.model.resident_blocks = 0;
   model::load(e.model, e.options.checkpoint, stack, e.stream, w4a4_opts);
   apply_pdd_defaults(e.options, e.model.weights.pdd_steps, e.model.weights.pdd_sigmas, e.model.weights.has_audio);
   if (e.model.weights.pdd_steps > 1) {
@@ -493,10 +536,7 @@ std::string short_gpu_name(int device) {
 
 void switch_device_and_plan(h3_engine& e, int from_device, int to_device, const plan::Settings& attn) {
   CUDA_CHECK(cudaSetDevice(from_device));
-  e.model.graph_cache.reset();
-  e.codecs.reset();
-  e.model.arena.release();
-  plan::close(e.model.plan);
+  release_resources(e);
   if (e.stream) { CUDA_CHECK(cudaStreamDestroy(e.stream)); e.stream = nullptr; }
   CUDA_CHECK(cudaSetDevice(to_device));
   e.gpu_name = short_gpu_name(to_device);
@@ -1216,13 +1256,14 @@ void set(h3_engine& e, const char* const* pairs, int count) {
   const Options before = e.options;
   const gpu::Profile prev_profile = e.model.profile;
   const std::string prev_gpu = e.gpu_name;
-  bool switched_device = false, replaced_plan = false;
+  bool switched_device = false, replaced_plan = false, started_rebranch = false;
 
   try {
     e.model.profile = profile;
     if (device_changed) {
+      switched_device = true;
       switch_device_and_plan(e, before.device, next.device, effective_attention(next));
-      switched_device = replaced_plan = true;
+      replaced_plan = true;
     } else {
       if (is_replan) { plan::close(e.model.plan); e.model.plan = plan::open(effective_attention(next)); replaced_plan = true; }
       if (is_recodecs) e.codecs.reset();
@@ -1231,23 +1272,38 @@ void set(h3_engine& e, const char* const* pairs, int count) {
     if (is_reload) {
       load_weights(e);
     } else {
-      if (is_rebranch) { const lora::Stack stack = lora::open(next_eff, model::linears()); model::attach_branches(e.model, stack, e.stream); }
+      if (is_rebranch) {
+        const lora::Stack stack = lora::open(next_eff, model::linears());
+        started_rebranch = true;
+        model::attach_branches(e.model, stack, e.stream);
+      }
       if (is_ref_lora_changed) load_ref_lora(e);
       if (is_recache) e.cache = make_cache(e);
     }
     if (!is_recodecs && is_preload_changed) {
       if (e.codecs) e.codecs->configure(e.options.vram_budget, e.options.is_preload_codecs);
       else if (e.options.is_preload_codecs) ensure_codecs(e);
-    } else if (is_recodecs && e.options.is_preload_codecs) {
+    } else if ((is_recodecs || (is_reload && !e.codecs)) && e.options.is_preload_codecs) {
       ensure_codecs(e);
     }
   } catch (...) {
     e.options = before, e.model.vram_budget = before.vram_budget, e.model.profile = prev_profile, e.gpu_name = prev_gpu;
-    if (is_reload) e.is_ready = false;
+    if (is_reload || switched_device) {
+      release_resources(e);
+    } else if (started_rebranch) {
+      clear_branches(e.model);
+      if (!loras_with(cur_eff, lora::Apply::branch).empty()) e.is_ready = false;
+    }
     try {
-      if (switched_device) switch_device_and_plan(e, next.device, before.device, effective_attention(before));
-      else if (replaced_plan) { plan::close(e.model.plan); e.model.plan = plan::open(effective_attention(before)); }
-    } catch (...) { e.is_ready = false; }
+      if (switched_device) {
+        switch_device_and_plan(e, next.device, before.device, effective_attention(before));
+      } else if (is_reload || replaced_plan) {
+        plan::close(e.model.plan);
+        e.model.plan = plan::open(effective_attention(before));
+      }
+    } catch (...) {
+      e.is_ready = false;
+    }
     throw;
   }
 }
@@ -1329,8 +1385,11 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
 void free_vram(h3_engine& e) {
   CUDA_CHECK(cudaSetDevice(e.options.device));
   if (e.stream) gpu::sync_setup(e.stream);
+  e.model.graph_cache.reset();
   park_heaps(e);
   e.codecs.reset();
+  e.result = {};
+  e.decoded = {};
   if (e.stream) gpu::sync_setup(e.stream);
 }
 
@@ -1568,4 +1627,13 @@ RefModBuildSummary build_refmod(std::span<const std::string_view> option_pairs,
   return {out_path, fmt, int(items.size()), total_tokens, elapsed_ms};
 }
 
+}
+
+h3_engine::~h3_engine() noexcept {
+  if (cudaSetDevice(options.device) != cudaSuccess) (void)cudaGetLastError();
+  h3::engine::detail::release_resources(*this);
+  if (stream) {
+    (void)cudaStreamDestroy(stream);
+    stream = nullptr;
+  }
 }
