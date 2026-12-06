@@ -1,3 +1,4 @@
+#include "cli.h"
 #include "serve.h"
 
 #include "engine/options.h"
@@ -529,6 +530,30 @@ int serve(const ServeConfig& cfg) {
                static_cast<unsigned long long>(router.renders()));
   std::fflush(stderr);
   return 0;
+}
+
+namespace http {
+
+int run(const std::vector<std::string>& args) {
+  ServeConfig cfg;
+  bool has_crf = false;
+  for (FlagCursor cur{args, 0, false}; !cur.done();) {
+    auto [key, eq] = cur.next();
+    if (key == "port") {
+      cfg.port = parse_flag_int<int>(key, cur.need(key, eq));
+      if (cfg.port <= 0 || cfg.port > 65535) usage("--port must be in 1..65535");
+    } else if (key == "listen") std::tie(cfg.host, cfg.port) = parse_listen_addr(cur.need(key, eq));
+    else if (key == "device") {
+      const std::string val = cur.need(key, eq);
+      cfg.device = parse_flag_int<int>(key, val);
+      cfg.engine_options.push_back("device=" + val);
+    } else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, has_crf))
+      push_engine_opt(cfg.engine_options, key, cur.opt(eq));
+  }
+  resolve_video_encode(cfg.video_encode, has_crf);
+  return serve(cfg);
+}
+
 }
 
 }

@@ -262,7 +262,7 @@ add_library(h3_h3_pipeline STATIC
   src/models/h3/codecs.cpp
   src/models/h3/codecopsd.cpp
   src/models/h3/prompt_format.cpp
-  src/models/h3/refmod_cli.cpp
+  src/models/h3/refmod_build.cpp
   src/models/h3/pipeline.cpp
 )
 target_link_libraries(h3_h3_pipeline PUBLIC h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_engine_util)
@@ -341,9 +341,16 @@ if(UNIX AND NOT APPLE)
   set_target_properties(tela_w4a4 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()
 
-add_executable(h3-cli apps/h3/main.cpp apps/h3/serve.cpp apps/h3/preview.cpp)
+add_executable(h3-cli
+  apps/tela/main.cpp
+  apps/tela/render.cpp
+  apps/tela/quantize.cpp
+  apps/tela/refmod.cpp
+  apps/tela/serve.cpp
+  apps/tela/preview.cpp
+)
 set_target_properties(h3-cli PROPERTIES OUTPUT_NAME tela)
-target_include_directories(h3-cli PRIVATE apps/h3)
+target_include_directories(h3-cli PRIVATE apps/tela)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)
 if(WIN32)
   target_link_libraries(h3-cli PRIVATE ws2_32)
@@ -408,7 +415,7 @@ if(H3_TESTS)
   add_library(h3_test_support INTERFACE)
   target_include_directories(h3_test_support INTERFACE
     ${PROJECT_SOURCE_DIR}/tests
-    ${PROJECT_SOURCE_DIR}/apps/h3
+    ${PROJECT_SOURCE_DIR}/apps/tela
     ${PROJECT_SOURCE_DIR}/apps/bench
   )
   target_include_directories(h3_test_support SYSTEM INTERFACE
@@ -455,9 +462,9 @@ if(H3_TESTS)
   h3_add_test(cpu engine_output_name tests/cpu/engine_output_name.cpp h3_engine)
   h3_add_test(cpu engine_pack tests/cpu/engine_pack.cpp h3_engine)
   h3_add_test(cpu engine_preview tests/cpu/engine_preview.cpp h3_engine)
-  target_sources(test_engine_preview PRIVATE apps/h3/preview.cpp)
+  target_sources(test_engine_preview PRIVATE apps/tela/preview.cpp)
   h3_add_test(cpu engine_preview_hud tests/cpu/engine_preview_hud.cpp h3_engine)
-  target_sources(test_engine_preview_hud PRIVATE apps/h3/preview.cpp)
+  target_sources(test_engine_preview_hud PRIVATE apps/tela/preview.cpp)
   h3_add_test(cpu engine_registry tests/cpu/engine_registry.cpp h3_engine)
   h3_add_test(cpu engine_request tests/cpu/engine_request.cpp h3_engine)
   h3_add_test(cpu engine_serve tests/cpu/engine_serve.cpp h3_engine)

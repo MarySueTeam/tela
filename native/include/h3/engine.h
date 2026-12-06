@@ -1,4 +1,4 @@
-// The H3 engine's C API: raw inputs in, frames and sound out. The CLI (apps/h3) and any server call these functions.
+// The H3 engine's C API: raw inputs in, frames and sound out. The CLI (apps/tela) and any server call these functions.
 #pragma once
 
 #include <stddef.h>

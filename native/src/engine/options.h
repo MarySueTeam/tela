@@ -64,6 +64,38 @@ std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir =
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts);
 RenderMeta render_meta(const h3_engine* engine);
 std::filesystem::path resolved_checkpoint(const h3_engine* engine);
-int run_refmod_cli(int argc, char** argv);
+enum class RefModKind : std::uint8_t { image, video, audio };
+
+struct RefModSource {
+  RefModKind kind = RefModKind::image;
+  std::filesystem::path path;
+  double megapixels = 0.0;
+};
+
+struct RefModBuild {
+  std::vector<RefModSource> sources;
+  std::string output;
+  std::string name;
+  std::string concept_type;
+  std::string description;
+  std::filesystem::path mask;
+  float retention = 1.0f;
+  double max_seconds = 30.0;
+  int max_frames = 0;
+  Dtype dtype = Dtype::f32;
+  std::vector<std::string> options;
+};
+
+struct RefModSummary {
+  std::filesystem::path path;
+  int format_version = 4;
+  int item_count = 0;
+  int token_count = 0;
+  Dtype dtype = Dtype::f32;
+  double elapsed_ms = 0.0;
+};
+
+std::optional<float> parse_refmod_retention(std::string_view text);
+RefModSummary build_refmod(const RefModBuild& req);
 
 }

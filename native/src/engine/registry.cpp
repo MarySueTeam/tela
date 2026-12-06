@@ -8,8 +8,12 @@
 
 namespace h3::engine {
 
-int run_refmod_cli(int argc, char** argv) {
-  return refmod::run_cli(argc, argv);
+std::optional<float> parse_refmod_retention(std::string_view text) {
+  return refmod::parse_retention_preset(text);
+}
+
+RefModSummary build_refmod(const RefModBuild& req) {
+  return refmod::build_bundle(req);
 }
 
 namespace detail {

@@ -292,7 +292,7 @@ inline std::optional<SizeSpec> parse_size(std::string_view text) {
 inline std::optional<RefKind> classify_media_ext(std::string_view ext) noexcept {
   static constexpr std::string_view k_img[] = {".png", ".jpg", ".jpeg", ".webp", ".bmp"};
   static constexpr std::string_view k_vid[] = {".mp4", ".mov", ".mkv", ".webm", ".avi"};
-  static constexpr std::string_view k_aud[] = {".wav", ".mp3", ".flac", ".ogg", ".m4a"};
+  static constexpr std::string_view k_aud[] = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"};
   auto in = [&](auto& xs) { return std::find(std::begin(xs), std::end(xs), ext) != std::end(xs); };
   if (in(k_img)) return RefKind::image;
   if (in(k_vid)) return RefKind::video;
