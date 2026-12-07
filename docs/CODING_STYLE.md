@@ -30,7 +30,7 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
 - **Single source of truth for model definitions — zero hardcoded dimensions:**
   - Every model family owns ONE config header (`models/<family>/config.h`) or `Config::load(const Safetensors&)` probe (like `qwen3vl::Config::load`) as its single source of truth for layer counts, dims, heads, channels, and defaults.
   - Family-specific options live in `models/<family>/options.{h,cpp}` extending `engine::Options` via `extra`; prompt templates live in per-family `models/<family>/prompt_format.{h,cpp}` calling `Tokenizer::special_id()`.
-  - Shared layers (`core/`, `kernels/`, `nn/`, `lora/`, `plan/`, `models/common/`, `engine/`, `apps/tela/`) NEVER hardcode model dimensions or include a family's config — pass dims via small value structs or explicit parameters (`heads`, `blocks`, `Dims`), query `ModelSpec`, and derive VRAM/byte budgets from `vram::usable_bytes()` + dry-run `nn::Ctx::measure()` / `Slots` + `vram::pick()` instead of ad-hoc `cudaMemGetInfo` math or magic byte floors.
+  - Shared layers (`core/`, `kernels/`, `nn/`, `lora/`, `plan/`, `models/common/`, `engine/`, `apps/tela/`) NEVER hardcode model dimensions or include a family's config — pass dims via small value structs or explicit parameters (`heads`, `blocks`, `Dims`), query `ModelSpec`, and derive byte budgets from `Placer` / `nn::Ctx::measure()` / `Slots` instead of magic byte literals.
   ```cpp
   // BAD (real violations: model dimensions leaked into shared layers & magic byte literals)
   // core/config.h:          constexpr int block_count = 50, hidden = 5376;
@@ -104,7 +104,7 @@ void ResidencyManagerEnsureVramBudget(size_t s); // Java stutter + unitless `s`
 // GOOD (zero stutter, explicit units, self-documenting)
 bool reuse_kv_stats = false;
 Placement arena::pack_slots(std::span<const Slot> slots, std::size_t align_bytes = 256);
-auto plan = vram::pick(candidates, vram::usable_bytes(budget_bytes));
+void text_encoder::set_vram_budget(Encoder& encoder, std::size_t bytes);
 ```
 
 ### Model Pipeline Verbs
@@ -117,7 +117,6 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
 | **Text / VLM Encoder** | `models/<encoder>/` (`text_encoder::`) | `open`, `load`, `encode` | `open` lazy handle + tokenizer; `load` eager host weights; overloaded `encode(...)` across input shapes (`TokenBatch`, multimodal batch). |
 | **Codecs / VAEs** | `vae::Encoder`, `vae::Decoder`, `vae::ImageDecoder`, `audio_vae::*`, `SolH3DWDHead` | `load`, `encode`, `decode` | Static `T::load(...)` returns `std::unique_ptr<T>` (optional `threads` / `cancel` for background host loads); overloaded `encode(...)` / `decode(...)` on distinct input types. |
 | **Layers** | `nn::` | `forward` (`operator()`) | Stateless layer compute over `nn::Ctx` (`RmsNorm`, `LayerNorm`, `Linear`, `Mlp`). |
-| **VRAM Planning** | `models/common/vram.h` (`vram::`) | `usable_bytes`, `pick` | Query usable VRAM budget and select the highest-tier candidate from dry-run `nn::Ctx::measure()` / `Slots` costs. |
 
 ## 4. CUDA & Hot-Loop Discipline
 
@@ -172,8 +171,7 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
   d_r_ = b.alloc<float>(std::size_t(max_nk) * q_);
   d_y_ = b.alloc<float>(std::size_t(max_n_) * q_);
   ```
-- **CUDA Graph & cache-key completeness.** Every parameter that alters launch topology, strides, or base addresses (`rows`, chunk sizes, `head_groups`, `device`, heap/buffer bases) must live in `GraphKey`. Gate non-capturable paths (streamed weights, dynamic branches) upfront via `check_graph_gate` before `cudaStreamBeginCapture`.
-- **RAII DeviceGuard & Ring FIFO.** Wrap device-targeted CUDA calls in a RAII device save/restore guard so thread-local CUDA device state is never silently mutated. Use `Ring::lease_pair` / `DualGuard` whenever leasing two ring slots simultaneously — never two separate C++ locals that destroy in LIFO order.
+- **CUDA Graph & cache-key completeness.** Every parameter that alters launch topology, strides, or base addresses (`rows`, `qkv_chunk`, `swiglu_chunk`, buffer pointers, `weights_hash`) must live in `GraphKey`. Gate non-capturable paths (streamed weights, dynamic branches) upfront via `check_graph_gate` before `cudaStreamBeginCapture`.
 - **Device kernel hygiene.** Mark non-aliasing pointers `__restrict__`, pass tile/head dims as `template <int ...>` constants, use vectorized loads (`float4`, `uint4`), and never use STL containers on device.
 
 ## 5. Safety, Assertions & Error Contract
